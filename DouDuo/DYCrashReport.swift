@@ -53,8 +53,7 @@ enum DYCrashReport {
             }
         }
         if kr == KERN_SUCCESS { used = Double(info.phys_footprint) / 1048576.0 }
-        let avail = Double(os_proc_available_memory()) / 1048576.0
-        return String(format: "%.0f/%.0fMB", used, avail)
+        return String(format: "%.0fMB", used)
     }
 
     static func install() {
