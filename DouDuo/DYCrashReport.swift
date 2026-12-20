@@ -125,13 +125,19 @@ extension DYCrashReport {
             ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         var vc = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
         if vc == nil { vc = scene?.windows.first?.rootViewController }
+        if vc == nil { vc = UIApplication.shared.windows.first(where: { $0.isKeyWindow })?.rootViewController }
         while let p = vc?.presentedViewController { vc = p }
         return vc
     }
 }
 
-private func showReport(_ msg: String, crashed: Bool) {
-    guard let host = DYCrashReport.topViewController() else { return }
+private func showReport(_ msg: String, crashed: Bool, attempt: Int = 0) {
+    guard let host = DYCrashReport.topViewController(), host.view.window != nil, host.presentedViewController == nil else {
+        if attempt < 10 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { showReport(msg, crashed: crashed, attempt: attempt + 1) }
+        }
+        return
+    }
     let vc = DYCrashReportController(text: msg, crashed: crashed)
     let nav = UINavigationController(rootViewController: vc)
     nav.modalPresentationStyle = .pageSheet
