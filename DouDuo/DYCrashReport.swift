@@ -24,7 +24,7 @@ enum DYCrashReport {
 
     static func mark(_ s: String) {
         let df = DateFormatter(); df.dateFormat = "HH:mm:ss"
-        let line = "\(df.string(from: Date())) \(s)"
+        let line = "\(df.string(from: Date())) \(s) [\(mem())]"
         UserDefaults.standard.set(line, forKey: stepKey)
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: timeKey)
         syncStep(line)
@@ -41,6 +41,20 @@ enum DYCrashReport {
             if i < 254 { stepBuf[i] = CChar(bitPattern: b); i += 1 }
         }
         stepBuf[i] = 0
+    }
+
+    static func mem() -> String {
+        var used = 0.0
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { p -> kern_return_t in
+            p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { q in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), q, &count)
+            }
+        }
+        if kr == KERN_SUCCESS { used = Double(info.phys_footprint) / 1048576.0 }
+        let avail = Double(os_proc_available_memory()) / 1048576.0
+        return String(format: "%.0f/%.0fMB", used, avail)
     }
 
     static func install() {
@@ -119,28 +133,50 @@ extension DYCrashReport {
 
 private func showReport(_ msg: String, crashed: Bool) {
     guard let host = DYCrashReport.topViewController() else { return }
-    let c = UIViewController()
-    c.title = crashed ? "上次崩溃记录" : "上次异常退出"
-    let tv = UITextView()
-    tv.translatesAutoresizingMaskIntoConstraints = false
-    tv.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-    tv.text = msg
-    tv.isEditable = false
-    tv.alwaysBounceVertical = true
-    c.view.addSubview(tv)
-    NSLayoutConstraint.activate([
-        tv.leadingAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
-        tv.trailingAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
-        tv.topAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.topAnchor, constant: 8),
-        tv.bottomAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
-    ])
-    let nav = UINavigationController(rootViewController: c)
-    c.navigationItem.leftBarButtonItem = UIBarButtonItem(title: "复制", style: .plain, primaryAction: UIAction { _ in
-        UIPasteboard.general.string = msg
-    })
-    c.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "关闭", style: .done, primaryAction: UIAction { _ in
-        nav.dismiss(animated: true)
-    })
+    let vc = DYCrashReportController(text: msg, crashed: crashed)
+    let nav = UINavigationController(rootViewController: vc)
     nav.modalPresentationStyle = .pageSheet
     host.present(nav, animated: true)
+}
+
+final class DYCrashReportController: UIViewController {
+    private let text: String
+    private let crashed: Bool
+
+    init(text: String, crashed: Bool) {
+        self.text = text
+        self.crashed = crashed
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        title = crashed ? "\u4e0a\u6b21\u5d29\u6e83\u8bb0\u5f55" : "\u4e0a\u6b21\u5f02\u5e38\u9000\u51fa"
+        let tv = UITextView()
+        tv.translatesAutoresizingMaskIntoConstraints = false
+        tv.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        tv.text = text
+        tv.isEditable = false
+        tv.alwaysBounceVertical = true
+        view.addSubview(tv)
+        NSLayoutConstraint.activate([
+            tv.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+            tv.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
+            tv.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            tv.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+        ])
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "\u590d\u5236", style: .plain, target: self, action: #selector(copyText))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "\u5173\u95ed", style: .done, target: self, action: #selector(closeSelf))
+    }
+
+    @objc private func copyText() {
+        UIPasteboard.general.string = text
+    }
+
+    @objc private func closeSelf() {
+        dismiss(animated: true)
+    }
 }
