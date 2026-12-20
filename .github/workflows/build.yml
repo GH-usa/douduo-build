@@ -1,0 +1,32 @@
+name: build-douduo
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s /Applications/Xcode_26.6.app 2>/dev/null || true
+          xcodebuild -version
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Fetch VLCKit
+        run: bash scripts/fetch-vlckit.sh
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build
+        run: |
+          xcodebuild -project DouDuo.xcodeproj -scheme DouDuo -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO build | tail -40
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/DouDuo.app Payload/
+          zip -qry DouDuo-mod.ipa Payload
+          ls -lh DouDuo-mod.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DouDuo-mod
+          path: DouDuo-mod.ipa
