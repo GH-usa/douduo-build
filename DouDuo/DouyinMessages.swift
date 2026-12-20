@@ -452,52 +452,7 @@ struct DYMessagesScreen: View {
     /// selected detail covers primary instead of becoming unreachable.
     @ViewBuilder
     private var messageContent: some View {
-        if #available(iOS 27.1, *) {
-            ArrangementView {
-                root
-                    .splitArrangementLayoutRatio(0.4)
-                    .layoutPriority(1)
-                    .opacity(!navigation.hasDetail || sidebarVisible ? 1 : 0)
-                    .allowsHitTesting(!navigation.hasDetail || sidebarVisible)
-                    .accessibilityHidden(navigation.hasDetail && !sidebarVisible)
-                    .clipped()
-            } secondary: {
-                ZStack {
-                    Color.black
-                    if !navigation.hasDetail {
-                        VStack(spacing: 10) {
-                            Image(systemName: "bubble.left.and.bubble.right.fill")
-                                .font(.title2).foregroundStyle(.secondary)
-                            Text("选择左侧消息查看详情").font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .anchorPreference(key: DYChatPaneBoundsKey.self, value: .bounds) { $0 }
-            }
-            .arrangementViewStyle(.split.axes(.horizontal))
-            .overlayPreferenceValue(DYChatPaneBoundsKey.self) { anchor in
-                GeometryReader { geo in
-                    let full = CGRect(origin: .zero, size: geo.size)
-                    let candidate = anchor.map { geo[$0] } ?? .zero
-                    let visible = full.intersection(candidate)
-                    let split = !visible.isNull && visible.width > 1 && candidate.minX > 1
-                        && candidate.maxX <= full.maxX + 1
-                    let area = split ? candidate : full
-                    detailPane
-                        .frame(width: max(1, area.width), height: max(1, area.height))
-                        .clipped()
-                        .opacity(navigation.hasDetail ? 1 : 0.001)
-                        .allowsHitTesting(navigation.hasDetail)
-                        .accessibilityHidden(!navigation.hasDetail)
-                        .position(x: area.midX, y: area.midY)
-                        .onChange(of: split, initial: true) { _, visible in sidebarVisible = visible }
-                }
-            }
-            .modifier(DYEdgeSwipeBack(action: backFromMessage))
-        } else {
-            legacyMessageContent
-        }
+        legacyMessageContent
     }
 
     /// iOS 27.1 以下回退：全屏覆盖（原行为）
