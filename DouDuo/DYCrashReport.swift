@@ -153,7 +153,7 @@ final class DYCrashReportController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        title = crashed ? "\u4e0a\u6b21\u5d29\u6e83\u8bb0\u5f55" : "\u4e0a\u6b21\u5f02\u5e38\u9000\u51fa"
+        title = crashed ? "上次崩溃记录" : "上次异常退出"
         let tv = UITextView()
         tv.translatesAutoresizingMaskIntoConstraints = false
         tv.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -167,8 +167,8 @@ final class DYCrashReportController: UIViewController {
             tv.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             tv.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
         ])
-        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "\u590d\u5236", style: .plain, target: self, action: #selector(copyText))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "\u5173\u95ed", style: .done, target: self, action: #selector(closeSelf))
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "复制", style: .plain, target: self, action: #selector(copyText))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "关闭", style: .done, target: self, action: #selector(closeSelf))
     }
 
     @objc private func copyText() {
