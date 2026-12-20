@@ -9,7 +9,7 @@ packages:
     path: Vendor/VLCKit
 settings:
   base:
-    MARKETING_VERSION: 1.3.14-mod4-dbg
+    MARKETING_VERSION: 1.3.14-mod5-dbg
     CURRENT_PROJECT_VERSION: "95"
     SWIFT_VERSION: "5.0"
     DEVELOPMENT_TEAM: ""

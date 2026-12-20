@@ -243,6 +243,12 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         return try await context.call(body, args: args, attempts: 1)
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DYCrashReport.mark("webcontent-terminated")
+        ready = false
+        reload()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // 安全 SDK 在 load 之后还要初始化一小会儿
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
@@ -1755,7 +1761,7 @@ struct DouyinFeedScreen: View {
                            moduleRequest: liveModuleRequest, classicPreviewChrome: !chromeMode.usesRail)
             } else if tab == .follow {
                 DYFollowFeed(bridge: bridge, insets: insets, active: tab == .follow && web == nil && !overlayOpen,
-                             onAuthor: { a in authorTarget = a.author },
+                             onAuthor: { a in if let s = a.author.secUid { DYAuthorPrefetch.shared.start(sec: s, bridge: bridge) }; authorTarget = a.author },
                              onLogin: { web = DYWebTarget(url: DouyinWeb.home) },
                              onToast: { showToast($0) })
             } else {
@@ -1796,12 +1802,12 @@ struct DouyinFeedScreen: View {
             if t != .live { live.stop() }
         }
         .fullScreenCover(isPresented: $showSearch) {
-            DYSearchScreen(bridge: bridge, onAuthor: { a in authorTarget = a.author })
+            DYSearchScreen(bridge: bridge, onAuthor: { a in if let s = a.author.secUid { DYAuthorPrefetch.shared.start(sec: s, bridge: bridge) }; authorTarget = a.author })
         }
         .fullScreenCover(isPresented: $showMine) {
             DYMineScreen(bridge: bridge,
                          onLogin: { showMine = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: DouyinWeb.home) } },
-                         onAuthor: { a in authorTarget = a.author })
+                         onAuthor: { a in if let s = a.author.secUid { DYAuthorPrefetch.shared.start(sec: s, bridge: bridge) }; authorTarget = a.author })
         }
         .sheet(item: $authorTarget) { a in
             DYAuthorScreen(bridge: bridge, author: a, onWeb: { u in web = DYWebTarget(url: u) })
@@ -2193,7 +2199,7 @@ struct DouyinFeedScreen: View {
                            onDoubleTap: { toggleLike(item.id, force: true) },
                            onComments: { withAnimation(.snappy) { showComments.toggle() } },
                            onSearch: { showSearch = true },
-                           onAuthor: { authorTarget = item.author },
+                           onAuthor: { if let s = item.author.secUid { DYAuthorPrefetch.shared.start(sec: s, bridge: bridge) }; authorTarget = item.author },
                            onSavePosition: { resume[item.id] = $0; saveSession() },
                            preloader: preloader,
                            bridge: bridge,

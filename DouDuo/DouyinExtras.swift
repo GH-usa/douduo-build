@@ -1313,6 +1313,28 @@ struct DYUserHeader: View {
 
 // MARK: - 作者主页（资料卡 + 原生作品网格；网页版只作兜底）
 
+@MainActor
+final class DYAuthorPrefetch {
+    static let shared = DYAuthorPrefetch()
+    private var tasks: [String: Task<DYUser, Error>] = [:]
+
+    func start(sec: String, bridge: DouyinBridge) {
+        guard tasks[sec] == nil else { return }
+        DYCrashReport.mark("author-prefetch-start")
+        tasks[sec] = Task { try await bridge.userProfile(sec) }
+    }
+
+    func value(sec: String, bridge: DouyinBridge) async throws -> DYUser {
+        if let t = tasks[sec] {
+            DYCrashReport.mark("author-prefetch-joined")
+            return try await t.value
+        }
+        let t = Task { try await bridge.userProfile(sec) }
+        tasks[sec] = t
+        return try await t.value
+    }
+}
+
 struct DYAuthorScreen: View {
     let bridge: DouyinBridge
     let author: DYAweme.Author
@@ -1408,13 +1430,15 @@ struct DYAuthorScreen: View {
 
     private func loadProfile(_ sec: String) async {
         DYCrashReport.mark("author-bridge-profile-start")
+        DYCrashReport.startBeat("author")
         do {
-            user = try await bridge.userProfile(sec)
+            user = try await DYAuthorPrefetch.shared.value(sec: sec, bridge: bridge)
             DYCrashReport.mark("author-bridge-profile-ok")
         } catch {
             err = error.localizedDescription
             DYCrashReport.mark("author-bridge-profile-fail")
         }
+        DYCrashReport.stopBeat()
     }
 
     private func loadFollow(_ sec: String) async {

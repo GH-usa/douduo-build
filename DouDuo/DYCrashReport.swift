@@ -58,7 +58,7 @@ enum DYCrashReport {
 
     static func install() {
         pathBuf = strdup(logURL.path)
-        for sig in [SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP] {
+        for sig in [SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP, SIGTERM, SIGHUP, SIGINT] {
             signal(sig, dySignalHandler)
         }
         NSSetUncaughtExceptionHandler { ex in
@@ -68,6 +68,42 @@ enum DYCrashReport {
             DYCrashReport.syncStep("EXC \(ex.name.rawValue)")
         }
         append("==== LAUNCH \(Date()) ====\n")
+    }
+
+    static var beatTimer: DispatchSourceTimer?
+    static var beatTag = ""
+
+    static func stamp() -> String {
+        let df = DateFormatter(); df.dateFormat = "HH:mm:ss.SSS"
+        return df.string(from: Date())
+    }
+
+    static func startBeat(_ tag: String) {
+        beatTag = tag
+        if beatTimer == nil {
+            let q = DispatchQueue(label: "dy.beat", qos: .background)
+            let t = DispatchSource.makeTimerSource(queue: q)
+            t.schedule(deadline: .now() + 0.4, repeating: 0.4)
+            t.setEventHandler {
+                DYCrashReport.append("BEAT \(DYCrashReport.stamp()) bg-\(DYCrashReport.beatTag)\n")
+            }
+            t.resume()
+            beatTimer = t
+            beatLoop(0)
+        }
+    }
+
+    static func beatLoop(_ n: Int) {
+        guard beatTimer != nil, n < 150 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            DYCrashReport.append("BEAT \(DYCrashReport.stamp()) main-\(DYCrashReport.beatTag)\n")
+            DYCrashReport.beatLoop(n + 1)
+        }
+    }
+
+    static func stopBeat() {
+        beatTimer?.cancel()
+        beatTimer = nil
     }
 }
 
