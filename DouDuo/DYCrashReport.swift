@@ -98,14 +98,8 @@ extension DYCrashReport {
         guard crashed || (recent && last.contains("author")) else { return }
         let tail = raw.split(separator: "\n").suffix(28).joined(separator: "\n")
         let msg = "最后一步: " + last + "\n\n" + (tail.isEmpty ? "(无崩溃记录)" : tail)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            guard let vc = topViewController() else { return }
-            let a = UIAlertController(title: crashed ? "上次崩溃记录" : "上次异常退出", message: msg, preferredStyle: .alert)
-            a.addAction(UIAlertAction(title: "复制", style: .default) { _ in
-                UIPasteboard.general.string = msg
-            })
-            a.addAction(UIAlertAction(title: "关闭", style: .cancel))
-            vc.present(a, animated: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            showReport(msg, crashed: crashed)
         }
         UserDefaults.standard.set(true, forKey: bgKey)
         if crashed { try? "".write(to: logURL, atomically: true, encoding: .utf8) }
@@ -121,4 +115,32 @@ extension DYCrashReport {
         while let p = vc?.presentedViewController { vc = p }
         return vc
     }
+}
+
+private func showReport(_ msg: String, crashed: Bool) {
+    guard let host = DYCrashReport.topViewController() else { return }
+    let c = UIViewController()
+    c.title = crashed ? "上次崩溃记录" : "上次异常退出"
+    let tv = UITextView()
+    tv.translatesAutoresizingMaskIntoConstraints = false
+    tv.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    tv.text = msg
+    tv.isEditable = false
+    tv.alwaysBounceVertical = true
+    c.view.addSubview(tv)
+    NSLayoutConstraint.activate([
+        tv.leadingAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.leadingAnchor, constant: 8),
+        tv.trailingAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
+        tv.topAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.topAnchor, constant: 8),
+        tv.bottomAnchor.constraint(equalTo: c.view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+    ])
+    let nav = UINavigationController(rootViewController: c)
+    c.navigationItem.leftBarButtonItem = UIBarButtonItem(title: "复制", style: .plain, primaryAction: UIAction { _ in
+        UIPasteboard.general.string = msg
+    })
+    c.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "关闭", style: .done, primaryAction: UIAction { _ in
+        nav.dismiss(animated: true)
+    })
+    nav.modalPresentationStyle = .pageSheet
+    host.present(nav, animated: true)
 }
