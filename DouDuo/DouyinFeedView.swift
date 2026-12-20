@@ -1229,6 +1229,8 @@ struct DouyinFeedScreen: View {
     private var chromeMode: DDChromeMode { DDChromeMode(rawValue: chromeModeRaw) ?? .classic }
     /// 半折叠/合屏：顶栏要整体左移躲开前摄挖孔，间距也收紧（默认模式用）
     @State private var topNudge: CGFloat = 0
+    /// 顶栏要让出的状态栏高度（整层 ignoresSafeArea 后 GeometryReader 拿到的是 0）
+    @State private var safeTopInset: CGFloat = 47
     /// 顶栏可用宽度：评论栏从右侧滑出时 = 视频区宽度，顶栏跟着视频居中、自适应收紧（默认模式用）
     @State private var topBarWidth: CGFloat?
     @State private var topChrome = CGRect.zero
@@ -1257,7 +1259,6 @@ struct DouyinFeedScreen: View {
                 VStack(spacing: 6) {
                     topBar
                 }
-                .padding(.top, hSize == .regular ? 0 : -80)
                 // 评论栏展开：顶栏只占视频那一块，跟着视频缩到左边。直播预览仍量这块的下沿。
                 .frame(width: topBarWidth)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1316,6 +1317,14 @@ struct DouyinFeedScreen: View {
         // 直播间返回键只保留 DYLiveRoomPage 里那一颗画面内「返回」胶囊：
         // 主视图不挂 NavigationStack / toolbar，避免 Duo 系统侧栏再渲染一个重复的返回按钮。
         .background(DouyinBridgeHost(bridge: bridge).frame(width: 1, height: 1).allowsHitTesting(false))
+        // 顶栏下移用：从窗口读真实顶部安全区（iPhone 刘海/灵动岛高度各不相同）
+        .background(
+            DDSafeAreaTopInsetReader { top in
+                if abs(top - safeTopInset) > 0.5 { safeTopInset = top }
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .task {
             guard !initialized else { return }
             initialized = true
@@ -1805,7 +1814,8 @@ struct DouyinFeedScreen: View {
     }
 
     /// 顶部一排：左菜单，中间 关注/推荐/直播，右边 搜索 / 我的
-    /// 顶栏：只留「关注 / 推荐 / 直播」三个纯文字页签，不用胶囊，与状态栏时间/信号同一行。
+    /// 顶栏：只留「关注 / 推荐 / 直播」三个纯文字页签，不用胶囊。
+    /// 整行压在状态栏下方（safeTopInset），避免被刘海/灵动岛挡住点不到。
     /// 自适应仅收紧间距；消息与头像入口始终保留最小触摸区。
     private var topBar: some View {
         ViewThatFits(in: .horizontal) {
@@ -1820,9 +1830,9 @@ struct DouyinFeedScreen: View {
         .frame(minHeight: 54)
         // 合屏避让：用右侧内缩把居中点推左（small move），绝不把左边的「关注」推出屏幕
         .padding(.trailing, topNudge)
-        // 外屏（compact）状态区更深：外屏时间约 85pt，内屏（regular）约 39pt
+        // 状态栏高度从窗口实时读取（刘海/灵动岛机型各不相同）；横屏时窗口报 0，只留 2pt。
         // 注意用 size class 判断，不能用容器宽度——评论栏打开时视频区会变窄。
-        .padding(.top, hSize == .regular ? 23 : 76)
+        .padding(.top, hSize == .regular ? 23 : safeTopInset + 2)
     }
 
     private func topBarRow(spacing: CGFloat, hPad: CGFloat) -> some View {
@@ -3639,5 +3649,58 @@ struct DYCommentImageViewer: View {
             .accessibilityIdentifier("douyin.comment.viewer.close")
         }
         .onAppear { page = target.start }
+    }
+}
+
+/// 顶栏下移：从宿主窗口读取真实顶部安全区。
+/// 整层 `.ignoresSafeArea(edges: .top)` 之后，SwiftUI 的 GeometryReader 会把
+/// safeAreaInsets 报成 0，所以只能问 UIView 所在的 window。
+private struct DDSafeAreaTopInsetReader: UIViewRepresentable {
+    var onChange: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> DDWindowSafeAreaProbe {
+        let probe = DDWindowSafeAreaProbe()
+        probe.onChange = onChange
+        return probe
+    }
+
+    func updateUIView(_ probe: DDWindowSafeAreaProbe, context: Context) {
+        probe.onChange = onChange
+        probe.reportIfNeeded()
+    }
+}
+
+final class DDWindowSafeAreaProbe: UIView {
+    var onChange: ((CGFloat) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportIfNeeded()
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        reportIfNeeded()
+    }
+
+    func reportIfNeeded() {
+        guard let window else { return }
+        var top = window.safeAreaInsets.top
+        // 竖屏兜底：万一宿主（如容器 App）没透传安全区，按刘海屏常见高度处理
+        let portrait = window.bounds.height >= window.bounds.width
+        if top <= 0 && portrait { top = 47 }
+        DispatchQueue.main.async { [weak self] in
+            self?.onChange?(top)
+        }
     }
 }
