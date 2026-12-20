@@ -84,6 +84,11 @@ struct DouDuoApp: App {
     @UIApplicationDelegateAdaptor(DouDuoAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        DYCrashReport.install()
+        DYCrashReport.presentReportIfNeeded()
+    }
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG
@@ -103,6 +108,7 @@ struct DouDuoApp: App {
         // 退到后台 / 锁屏：短视频按「后台播放」停声。直播走同一条恢复，是否出声看「后台直播声音」。
         // 回到前台会先经过 inactive。这里如果当成后台，会把刚刚恢复的直播立刻停掉。
         .onChange(of: scenePhase) { _, phase in
+            DYCrashReport.setBackground(phase == .background)
             #if DEBUG
             LocalVideoLaunch.log("DDSCENE phase=\(String(describing: phase))")
             #endif

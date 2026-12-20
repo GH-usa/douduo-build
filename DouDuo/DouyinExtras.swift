@@ -1377,12 +1377,16 @@ struct DYAuthorScreen: View {
             DYListPlayer(bridge: bridge, title: author.name.isEmpty ? "作品" : author.name, items: posts, start: p.index,
                          loadMore: { await loadPosts() }, onAuthor: { _ in })
         }
+        .onAppear { DYCrashReport.mark("author-view-appear") }
         .task {
+            DYCrashReport.mark("author-task-start")
             guard let s = author.secUid else { err = "没有作者信息"; hasMore = false; return }
             async let profile: Void = loadProfile(s)
             async let state: Void = loadFollow(s)
             _ = await (profile, state)
+            DYCrashReport.mark("author-task-profile-done")
             _ = await loadPosts()
+            DYCrashReport.mark("author-task-posts-done")
         }
     }
 
@@ -1403,7 +1407,14 @@ struct DYAuthorScreen: View {
     }
 
     private func loadProfile(_ sec: String) async {
-        do { user = try await bridge.userProfile(sec) } catch { err = error.localizedDescription }
+        DYCrashReport.mark("author-bridge-profile-start")
+        do {
+            user = try await bridge.userProfile(sec)
+            DYCrashReport.mark("author-bridge-profile-ok")
+        } catch {
+            err = error.localizedDescription
+            DYCrashReport.mark("author-bridge-profile-fail")
+        }
     }
 
     private func loadFollow(_ sec: String) async {

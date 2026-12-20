@@ -25,11 +25,10 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/DouDuo.app Payload/
-          strip -x Payload/DouDuo.app/DouDuo 2>/dev/null || true
           strip -x Payload/DouDuo.app/Frameworks/MobileVLCKit.framework/MobileVLCKit 2>/dev/null || true
           zip -qry DouDuo-mod.ipa Payload
           ls -lh DouDuo-mod.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: DouDuo-mod
+          name: DouDuo-mod3-dbg
           path: DouDuo-mod.ipa

@@ -2777,7 +2777,7 @@ struct DYVideoPage: View {
     private func info(_ fg: Color) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Button(action: { if !boost.blocksTap { onAuthor() } }) {
+                Button(action: { if !boost.blocksTap { DYCrashReport.mark("author-tap"); onAuthor() } }) {
                     HStack(spacing: 8) {
                         CachedAsyncImage(url: item.author.avatar.flatMap(URL.init(string:))) { img in
                             img.resizable().scaledToFill()
