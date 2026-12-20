@@ -1322,8 +1322,6 @@ struct DouyinFeedScreen: View {
             DDSafeAreaTopInsetReader { top in
                 if abs(top - safeTopInset) > 0.5 { safeTopInset = top }
             }
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
         )
         .task {
             guard !initialized else { return }
