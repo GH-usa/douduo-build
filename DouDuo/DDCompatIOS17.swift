@@ -42,7 +42,7 @@ extension View {
                 .background(.ultraThinMaterial, in: shape.shape)
                 .overlay {
                     if let tint = glass.tintColor {
-                        shape.shape.fill(tint.opacity(0.22))
+                        shape.shape.fill(tint.opacity(0.22)).allowsHitTesting(false)
                     }
                 }
         }
