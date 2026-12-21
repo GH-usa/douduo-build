@@ -109,6 +109,9 @@ struct DYSystemTabBar: ViewModifier {
                 .onChange(of: hidden, initial: true) { _, h in
                     if let owner { DYClassicBarState.shared.set(owner, hidden: h) }
                 }
+        } else if #unavailable(iOS 27.1) {
+            // iOS 17–27.0 的经典/跑马灯/极简模式都由自绘底栏接管，隐藏系统标签栏
+            content.toolbar(.hidden, for: .tabBar)
         } else { content }
     }
 }
