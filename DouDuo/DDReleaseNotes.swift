@@ -167,16 +167,6 @@ struct DDReleaseNotesModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .task {
-                if let v = DDReleaseNotes.pendingWhatsNew() {
-                    // 先确认读得到说明再弹；读不到下次启动再试
-                    let ok = await DDReleaseNotes.fetch(version: v) != nil
-                    DYLiveModel.log("DDWHATSNEW v=\(v) notes=\(ok ? 1 : 0)")
-                    if ok { sheet = .whatsNew(v) }
-                    return
-                }
-                if let u = await DDUpdateChecker.check() { sheet = .update(u) }
-            }
             .sheet(item: Binding(get: { sheet.map(DDSheetBox.init) }, set: { if $0 == nil { closed() } })) { box in
                 DDReleaseNotesSheet(mode: box.mode, onUpdate: {
                     if case .update(let u) = box.mode { DDUpdateChecker.open(u) }

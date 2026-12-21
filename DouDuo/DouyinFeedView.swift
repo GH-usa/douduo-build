@@ -5091,7 +5091,12 @@ struct DYUpstreamVideoPage: View {
                             .modifier(DYRailReservedNudge(railEdge: .leading))
                             .padding(.bottom, actionsLift)
                     }
-                    info(fg).opacity(chromeHidden ? 0 : 1).allowsHitTesting(!chromeHidden)
+                    VStack(alignment: .leading, spacing: 10) {
+                        DYRailRow(slots: railSlots(fg), blocksTap: { boost.blocksTap })
+                            .opacity(chromeHidden ? 0 : 1)
+                            .allowsHitTesting(!chromeHidden)
+                        info(fg).opacity(chromeHidden ? 0 : 1).allowsHitTesting(!chromeHidden)
+                    }
                     Spacer(minLength: 0)
                     if !capsuleOnLeft {
                         actions(fg)
@@ -5315,9 +5320,6 @@ struct DYUpstreamVideoPage: View {
     private func actions(_ fg: Color) -> some View {
         VStack(spacing: theme.media.actionGroupSpacing) {
             if let onBack { backButton(fg, onBack) }
-            DYRailCapsule(slots: railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost)
-                .opacity(chromeHidden ? 0 : 1)
-                .allowsHitTesting(!chromeHidden)
                 .accessibilityHidden(chromeHidden)
             if immersed {
                 DYImmersiveExitButton(tint: fg) { withAnimation(.easeOut(duration: 0.2)) { immersive.on = false } }

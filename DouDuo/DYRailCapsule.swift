@@ -92,6 +92,54 @@ struct DYRailCapsule: View {
     }
 }
 
+/// 横排互动条：和竖版胶囊同源槽位，去掉玻璃底，只保留图标 + 数字
+struct DYRailRow: View {
+    let slots: [DYRailSlot]
+    var blocksTap: () -> Bool = { false }
+    @Environment(\.appTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ForEach(slots.indices, id: \.self) { i in item(slots[i]) }
+        }
+        .themeShadow(.mediaLabel)
+    }
+
+    @ViewBuilder
+    private func item(_ slot: DYRailSlot) -> some View {
+        Button(action: { if !blocksTap() { slot.action() } }) {
+            VStack(spacing: 2) {
+                Group {
+                    switch slot.glyph {
+                    case .fit(let inward):
+                        DYFitCornerGlyph(inward: inward)
+                            .stroke(slot.tint, style: StrokeStyle(lineWidth: theme.media.actionGlyphStroke, lineCap: .round, lineJoin: .round))
+                            .frame(width: 19, height: 19)
+                    case .symbol(let name):
+                        Image(systemName: name)
+                            .font(.system(size: 18 * slot.iconScale, weight: .regular, design: .rounded))
+                            .foregroundStyle(slot.tint)
+                            .frame(height: 19)
+                    }
+                }
+                if !slot.text.isEmpty {
+                    Text(slot.text).font(.system(size: 10, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
+                        .lineLimit(1).minimumScaleFactor(0.6)
+                }
+            }
+            .frame(width: 42)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(slot.id)
+        .modifier(DYRailSlotLabel(label: slot.label))
+        .modifier(DYRailSlotFrame(onFrame: slot.onFrame))
+    }
+}
+
 private struct DYRailSlotFrame: ViewModifier {
     let onFrame: ((CGRect) -> Void)?
     func body(content: Content) -> some View {

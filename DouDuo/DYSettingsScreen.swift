@@ -439,10 +439,6 @@ struct DDAboutScreen: View {
             // 关注我们 / 我们的其他 App 等：内容从官网 oneduo.app/about/about.json 拉
             ODAboutSections(app: "douduo")
             Section {
-                Button { showNotes = true } label: {
-                    DDSettingRow(icon: "sparkles", tint: DDSettingTint.blue, title: "本版更新内容") { link }
-                }
-                .accessibilityIdentifier("douyin.about.notes")
                 Button { openURL(DDUpdateChecker.repoURL) } label: {
                     DDSettingRow(icon: "chevron.left.forwardslash.chevron.right", tint: DDSettingTint.gray, title: "抖多开源仓库",
                                  subtitle: DDUpdateChecker.repo) { link }
