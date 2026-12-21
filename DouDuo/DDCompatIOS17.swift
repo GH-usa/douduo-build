@@ -124,6 +124,8 @@ struct DDGeometryPreferenceKey<T: Equatable>: PreferenceKey {
     static var defaultValue: T? { nil }
     static func reduce(value: inout T?, nextValue: () -> T?) {
         if let next = nextValue() { value = next }
+    }
+}
 
 // MARK: - iOS 18 Mutex 回退（NSLock）
 final class DDMutex<Value> {
