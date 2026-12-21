@@ -1,9 +1,6 @@
-// 本地视频缓存：
-// - 正在播的这条：立刻开始缓存（长视频只缓存头部），划走就停
-// - 后面 1–2 条：只预取头部，刷到时能本地起播
-// - 完整缓存的条目下次刷到/重开 App 直接播本地
+import AVFoundation
 import Foundation
-import UIKit
+import Synchronization
 
 /// 浏览会话保存在 Application Support，不随视频缓存清理或系统回收而丢失。
 struct DYFeedSession: Codable {
@@ -22,6 +19,25 @@ struct DYFeedSession: Codable {
               session.items.contains(where: { $0.id == session.currentID }) else { return nil }
         return session
     }
+    private static let saveQueue = DispatchQueue(label: "douduo.feed.session", qos: .utility)
+    private static let pendingLock = NSLock()
+    nonisolated(unsafe) private static var pending: DYFeedSession?
+
+    func saveInBackground() {
+        Self.pendingLock.lock()
+        let scheduled = Self.pending != nil
+        Self.pending = self
+        Self.pendingLock.unlock()
+        guard !scheduled else { return }
+        Self.saveQueue.async {
+            Self.pendingLock.lock()
+            let s = Self.pending
+            Self.pending = nil
+            Self.pendingLock.unlock()
+            s?.save()
+        }
+    }
+
     func save() {
         guard items.contains(where: { $0.id == currentID }),
               let data = try? JSONEncoder().encode(self) else { return }
@@ -32,17 +48,26 @@ struct DYFeedSession: Codable {
 
 actor DYVideoCache {
     static let shared = DYVideoCache()
-    static let countKey = "douyin_cache_count_v2"
-    static let defaultCount = 5
-    /// 超过这个时长不整条下载，只缓存头部
-    static let maxDuration: Double = 600
-    /// 头部缓存字节数：约 6–20 秒（抖音码率 0.5–3 Mbps），够起播
-    static let headBytes = 4_000_000
-    /// 后面几条做头部预取（刷过来不卡的关键）
-    static let headPrefetch = 2
-    /// 保守按 3.2 Mbps 折算，宁可早一点切在线流，也不要播到没数据的尾部
+    static let defaultCount = 10
+    /// 超过这个时长不缓存（整条太大），直接在线播。30 分钟以内整条下，长视频切换也能秒开
+    static let maxDuration: Double = 1800
+    /// 播放中的长视频避免同时整条下载，给起播和缓冲留出带宽。
+    static let longThreshold: Double = 600
+    /// 「已看过」的缓存最多留几条：看过的没必要占盘，重启也不该再刷到
+    static let watchedKeep = 3
+    /// 单条缓存体积上限（估算）：超过就不整条下，避免 20 分钟以上的大片把盘和带宽吃满
+    static let sizeCap: Double = 400 * 1024 * 1024
+    /// 不超过这个时长的算短视频：整条几秒内下完，优先下；更长的排在后面，不堵下一条
+    static let blockingDuration: Double = 90
+    /// 给下一、下下条准备完整缓存。
+    static let headPrefetch = 30
+    /// 对照用：DOUDUO_HEADS=<条数> 临时改预取开头的条数；没设时行为不变
+    nonisolated static var headPrefetchCount: Int {
+        ProcessInfo.processInfo.environment["DOUDUO_HEADS"].flatMap(Int.init).map { max(0, $0) } ?? headPrefetch
+    }
     static let assumeBitsPerSecond: Double = 2_500_000
-    static let maxBytes = 2 * 1024 * 1024 * 1024
+    /// 视频缓存体积上限，跟随设置里的缓存上限
+    nonisolated static var maxBytes: Int { DYCacheLimit.videoBytes }
 
     struct Entry: Codable {
         var aweme: DYAweme
@@ -50,232 +75,549 @@ actor DYVideoCache {
         var added: Double
         var bytes: Int
     }
-    /// 头部缓存索引
-    struct Head: Codable {
-        var id: String
-        var bytes: Int
-        var added: Double
-    }
-
-    nonisolated static let dir: URL = {
-        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("dd-videos", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
-    }()
+    nonisolated static let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("dd-videos", isDirectory: true)
     nonisolated static var indexURL: URL { dir.appendingPathComponent("index.json") }
-    nonisolated static var headIndexURL: URL { dir.appendingPathComponent("heads.json") }
     nonisolated static func fileURL(_ id: String) -> URL { dir.appendingPathComponent("\(id).mp4") }
-    nonisolated static func headURL(_ id: String) -> URL { dir.appendingPathComponent("\(id).head") }
-
-    nonisolated static var limit: Int {
-        (UserDefaults.standard.object(forKey: countKey) as? Int) ?? defaultCount
+    private nonisolated static var headIndexURL: URL { dir.appendingPathComponent("heads.json") }
+    private nonisolated static func headURL(_ id: String) -> URL { dir.appendingPathComponent("\(id).head") }
+    private nonisolated static func headFiles() -> [URL] {
+        let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])
+        return (files ?? []).filter { $0.pathExtension == "head" }
     }
+
+    /// 预缓存条数固定 10 条
+    nonisolated static let limit = defaultCount
 
     /// 已经整条下完的本地文件
     nonisolated static func localURL(_ id: String) -> URL? {
+        DYOfflineVideoStore.localURL(id) ?? automaticURL(id)
+    }
+
+    private nonisolated static func automaticURL(_ id: String) -> URL? {
         let f = fileURL(id)
         return FileManager.default.fileExists(atPath: f.path) ? f : nil
     }
 
-    /// 头部缓存（够起播即可）
-    nonisolated static func headFile(_ id: String) -> URL? {
-        let f = headURL(id)
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: f.path)[.size]) as? Int, size > 120_000 else { return nil }
-        return f
-    }
-
-    /// 头部缓存能安全播到的秒数（保守折算，留 1.5 秒余量）
-    nonisolated static func headPlayableSeconds(_ id: String) -> Double? {
-        guard let f = headFile(id),
-              let size = (try? FileManager.default.attributesOfItem(atPath: f.path)[.size]) as? Int else { return nil }
-        let s = Double(size) * 8 / assumeBitsPerSecond - 2.0
-        return s > 1 ? s : nil
+    private nonisolated static func readIndex() -> [Entry]? {
+        guard let data = try? Data(contentsOf: indexURL) else { return nil }
+        return try? JSONDecoder().decode([Entry].self, from: data)
     }
 
     /// 启动时用：缓存好、还没看过的，按加入顺序
     nonisolated static func pendingSnapshot() -> [DYAweme] {
-        guard let d = try? Data(contentsOf: indexURL),
-              let list = try? JSONDecoder().decode([Entry].self, from: d) else { return [] }
-        return list.filter { !$0.watched && localURL($0.aweme.id) != nil }.map(\.aweme)
+        (readIndex() ?? []).filter { !$0.watched && automaticURL($0.aweme.id) != nil }.map(\.aweme)
     }
 
     /// 调试日志用（不要求精确）
-    nonisolated(unsafe) static var activeDownloads = 0
+    private static let downloadCount = Mutex(0)
+    nonisolated static var activeDownloads: Int { downloadCount.withLock { $0 } }
 
     private var entries: [Entry]
-    private var heads: [Head]
     private var job: Task<Void, Never>?
     private var jobID: String?
+    private var focusedItems: [DYAweme] = []
+    private var longCompletion: Task<Void, Never>?
     private var failed: Set<String> = []
-    /// async 方法里不直接引用 DYAweme 作为参数类型（该编译器在此处解析失败），改用它中转
-    private var pending: [String: DYAweme] = [:]
+    /// 本次运行已划到过的：markWatched 时这条可能还没入库（边下边播看着看着才拼齐 / 整条下载晚于划到），
+    /// 入库时按这里置已看，否则重启后会被当成「没看过」塞回推荐
+    private var watchedIDs: Set<String> = []
+    private var prepared = false
+    private var clearing = false
+    private var manualBatch = false
+    private var offlineLibraryRevision = 0
+    private var playbackWaiting = false
     private let session: URLSession
 
     init() {
         let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.httpMaximumConnectionsPerHost = 6
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 600
         cfg.waitsForConnectivity = false
+        cfg.urlCache = nil
         session = URLSession(configuration: cfg)
-        if let d = try? Data(contentsOf: Self.indexURL), let list = try? JSONDecoder().decode([Entry].self, from: d) {
-            entries = list.filter { Self.localURL($0.aweme.id) != nil }
-        } else {
-            entries = []
-        }
-        if let d = try? Data(contentsOf: Self.headIndexURL), let list = try? JSONDecoder().decode([Head].self, from: d) {
-            heads = list.filter { Self.headFile($0.id) != nil }
-        } else {
-            heads = []
+        entries = (Self.readIndex() ?? []).filter { Self.automaticURL($0.aweme.id) != nil }
+    }
+
+    func setPlaybackWaiting(_ v: Bool) { playbackWaiting = v }
+
+    /// 播放器直接调用（不 await）：起播/卡顿时让缓存下载让路
+    nonisolated func reportPlaybackWaiting(_ v: Bool) {
+        Task { await setPlaybackWaiting(v) }
+    }
+
+    private func waitWhilePlaybackWaiting() async {
+        for _ in 0..<40 where playbackWaiting && !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(200))
         }
     }
 
-    /// 播放焦点变了：缓存在播的这条（划走上一条就停），并预取后面几条的头部
     func focus(current: DYAweme?, ahead: [DYAweme]) {
-        guard Self.limit > 0 else { job?.cancel(); job = nil; jobID = nil; return }
-        let target = current ?? ahead.first
-        guard let target else { return }
-        if jobID == target.id, job != nil { return }
-        job?.cancel()
-        job = nil
+        guard !clearing, !manualBatch else { return }
+        // 整条下几条看流量策略（DYNetPolicy）：用流量且省流量开 → 0（开头几秒由预热播放器经 ddstream 取，
+        // 看完的条由边下边播自然拼成完整文件再收进来）；Wi-Fi 省流量关 → 按预缓存数量整条下
+        let whole = DYNetPolicy.current.whole
+        if DYStream.enabled, DYNetPath.shared.cellular, whole == 0 {
+            job?.cancel(); job = nil; jobID = nil
+            prepare()
+            return
+        }
+        prepare()
+        let previous = job
+        guard Self.limit > 0 else {
+            previous?.cancel()
+            longCompletion?.cancel()
+            jobID = nil
+            focusedItems = []
+            evict()
+            save()
+            return
+        }
+        guard let target = current ?? ahead.first else { return }
+        let rest = current == nil ? Array(ahead.dropFirst()) : ahead
+        let follow = Array(rest.prefix(whole))
+        let candidates = [target] + follow
+        focusedItems = candidates
+        if jobID == target.id { return }
+        previous?.cancel()
         jobID = target.id
-        let follow = Array(ahead.dropFirst().prefix(Self.headPrefetch))
-        pending[target.id] = target
-        for a in follow { pending[a.id] = a }
+        // 边下边播时当前这条由播放器自己边播边存，整条下载只管后面的，免得同一条下两遍。
+        // 省流量（whole=0）时一条都不整条下；关掉省流量就按设置条数整条下（长视频也下，仍受 30 分钟 / 400MB 上限）
+        let plan = (whole == 0 ? [] : Self.plan(current: target, ahead: follow))
+            .filter { !(DYStream.enabled && current != nil && $0 == target.id) }
+        // 边下边播时：先把后面最多 30 条的开头下好（低优先级、串行），再整条预下（整条下载会把下一条的开头挤掉，见 fillHead）
+        let heads = DYStream.enabled
+            ? Array(rest.prefix(Self.headPrefetchCount)).filter { $0.images.isEmpty && $0.play != nil && Self.localURL($0.id) == nil }
+            : []
         job = Task { [weak self] in
+            await previous?.value
+            guard self != nil else { return }
+            for a in heads {
+                guard !Task.isCancelled else { return }
+                if let u = a.play.flatMap(URL.init(string:)) { await DYStreamLoader.shared.fillHead(a, remote: u) }
+            }
             guard let self else { return }
-            await self.store(id: target.id)
-            for a in follow {
-                if Task.isCancelled { return }
-                await self.store(id: a.id)
+            for id in plan {
+                guard !Task.isCancelled else { return }
+                if let item = candidates.first(where: { $0.id == id }) {
+                    await self.store(item)
+                }
             }
         }
     }
 
-    /// 划走 / 离开：立刻停止缓存
-    func stopCaching() {
-        job?.cancel(); job = nil; jobID = nil
-    }
-
-    /// 只缓存整条视频：不再存「头部」，也就没有「头部播完接在线流」那一下切换
-    /// （切换必然有一瞬闪烁/缓冲，长痛不如短痛）
-    private func store(id: String) async {
-        guard let a = pending[id], a.images.isEmpty, a.play != nil else { return }
-        if Self.localURL(a.id) != nil { return }
-        if failed.contains(a.id) { return }
-        // 超长的视频整条太大，干脆不缓存，直接走在线流（不会闪，只是首帧慢一点）
-        guard a.duration <= Self.maxDuration else { return }
-        if Task.isCancelled { return }
-        await storeFull(id: id)
-    }
-
-    /// 头部缓存：Range 请求前 2.5MB（服务端忽略 Range 返回整条时截取前段）
-    /// 抖音直连 CDN 的 play 地址对 App 自己的请求会 403（播放器能播）；
-    /// 实测 `/aweme/v1/play/`（带 sign，302 跳 CDN）和 playFast 可以正常下载。
-    private func downloadURLs(_ a: DYAweme) -> [URL] {
-        [a.playAlt, a.playFast, a.play].compactMap { $0 }.compactMap { URL(string: $0) }
-    }
-
-    private func storeHead(id: String) async {
-        guard let a = pending[id] else { return }
-        let t0 = Date()
-        Self.activeDownloads = 1
-        defer { Self.activeDownloads = 0 }
-        for u in downloadURLs(a) {
-            if Task.isCancelled { return }
-            var r = URLRequest(url: u)
-            DYMedia.headers.forEach { r.setValue($1, forHTTPHeaderField: $0) }
-            r.setValue("bytes=0-\(Self.headBytes - 1)", forHTTPHeaderField: "Range")
-            do {
-                let (data, resp) = try await session.data(for: r)
-                guard let h = resp as? HTTPURLResponse else { continue }
-                guard h.statusCode == 200 || h.statusCode == 206 else {
-                    DYLiveModel.log("DDHEAD status=\(h.statusCode) host=\(u.host ?? "-") id=\(a.id)")
-                    continue
-                }
-                let slice = data.count > Self.headBytes ? data.prefix(Self.headBytes) : data
-                guard slice.count > 120_000 else { continue }
-                try slice.write(to: Self.headURL(a.id))
-                heads.removeAll { $0.id == a.id }
-                heads.append(Head(id: a.id, bytes: slice.count, added: Date().timeIntervalSince1970))
-                let cap = max(Self.limit * 2, 40)
-                if heads.count > cap { heads.removeFirst(heads.count - cap) }
-                saveHeads()
-                DYLiveModel.log("DDHEAD ok \(a.id) \(slice.count / 1024)KB host=\(u.host ?? "-") \(String(format: "%.1f", Date().timeIntervalSince(t0)))s")
-                return
-            } catch {
-                DYLiveModel.log("DDHEAD fail host=\(u.host ?? "-") \(error.localizedDescription)")
-            }
+    /// Wi-Fi 省流量关时按预缓存数量整条下（含长视频，受 30 分钟 / 400MB 上限）。省流量开时一条都不整条下。
+    /// 整条缓存的顺序（纯函数，脚本测试直接跑）：
+    /// 先下一条、当前、再后面一条里的短视频（≤90 秒），再补长视频（当前 → 下一条 → 后面），超 10 分钟的不排。
+    nonisolated static func plan(current: DYAweme, ahead: [DYAweme]) -> [String] {
+        func playable(_ a: DYAweme) -> Bool { a.images.isEmpty && a.play != nil }
+        func quick(_ a: DYAweme) -> Bool { a.duration > 0 && a.duration <= blockingDuration }
+        /// 能整条下：时长在范围内、估算体积不至于太大
+        func cacheable(_ a: DYAweme) -> Bool {
+            a.duration > 0 && a.duration <= maxDuration
+                && a.duration * assumeBitsPerSecond / 8 <= sizeCap
         }
-        if !Task.isCancelled { failed.insert(a.id) }
+        let next = Array(ahead.prefix(1)), later = Array(ahead.dropFirst())
+        // 正在播的这条：短的下完不碍事；长的（还在联网播）绝不同时整条下载，
+        // 否则下载和播放抢同一条连接，起播要等到十秒以上（实测 dur=1228 等了 11.78s 还没起）
+        let currentIsLong = current.duration > longThreshold && localURL(current.id) == nil
+        let order = (currentIsLong ? [] : [current]) + next + later
+        var out: [String] = []
+        for a in order where playable(a) && quick(a) && cacheable(a) && !out.contains(a.id) { out.append(a.id) }
+        for a in order where playable(a) && !quick(a) && cacheable(a) && !out.contains(a.id) { out.append(a.id) }
+        return out
     }
 
-    /// 整条缓存（≤300 秒的视频才做；划走会取消，头部缓存已留下）
-    private func storeFull(id: String) async {
-        guard let a = pending[id] else { return }
+    private func store(_ item: DYAweme) async {
+        guard Self.localURL(item.id) == nil, !failed.contains(item.id) else { return }
+        await waitWhilePlaybackWaiting()
+        guard !Task.isCancelled, Self.limit > 0 else { return }
+        // 边下边播开着：整条预下也写进同一个边下边播文件（播放器正在读的那份），拼齐后自动收进来，
+        // 不再另下一份完整文件（模拟器实测：两条路各下一遍，同一条视频花两倍流量）
+        if DYStream.enabled, let remote = item.play.flatMap(URL.init(string:)) {
+            let t0 = Date()
+            if await DYStreamLoader.shared.fillWhole(item, remote: remote) {
+                // 收进正式缓存是异步的，等它落地再继续，免得下一轮又当成没缓存
+                for _ in 0..<20 where Self.localURL(item.id) == nil { try? await Task.sleep(for: .milliseconds(50)) }
+                DYLiveModel.log("DDCACHE ok \(item.id) via-stream \(String(format: "%.1f", Date().timeIntervalSince(t0)))s total=\(entries.count)")
+            } else if !Task.isCancelled {
+                failed.insert(item.id)
+            }
+            return
+        }
+        await storeFull(item)
+    }
+
+    private func downloadURLs(_ item: DYAweme) -> [URL] {
+        [item.play, item.playAlt, item.playFast].compactMap { $0 }.compactMap { URL(string: $0) }
+    }
+
+    /// 较大的视频用四条 Range 请求并行下载。
+    private static let segments = 4
+    /// 小于这个体积就单连接，分段反而多几次握手
+    private static let segmentMinBytes = 6 * 1024 * 1024
+
+    /// 播过 10 秒后补齐已经有头段的长视频。常规预缓存仍使用完整文件，
+    /// 避免用只有部分数据的 MP4 起播时的 AVFoundation 解码错误。
+    func completeLong(id: String) async {
+        guard !clearing, !manualBatch, Self.limit > 0, longCompletion == nil,
+              Self.localURL(id) == nil,
+              let item = focusedItems.first(where: { $0.id == id }) else { return }
+        let head = Self.headURL(id)
+        guard let bytes = try? head.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes > 120_000 else { return }
+        let completion = Task {
+            await waitWhilePlaybackWaiting()
+            await storeFull(item, fromHead: head)
+        }
+        longCompletion = completion
+        await completion.value
+        longCompletion = nil
+    }
+
+    private func storeFull(_ item: DYAweme, fromHead head: URL? = nil) async {
+        let fm = FileManager.default
         let t0 = Date()
-        for u in downloadURLs(a) {
-            if Task.isCancelled { return }
-            var r = URLRequest(url: u)
-            DYMedia.headers.forEach { r.setValue($1, forHTTPHeaderField: $0) }
+        Self.downloadCount.withLock { $0 += 1 }
+        defer { Self.downloadCount.withLock { $0 -= 1 } }
+
+        let urls = downloadURLs(item)
+        for url in head == nil ? urls[...] : urls.prefix(1) {
+            guard !Task.isCancelled else { return }
+            let staging = DYStorageFiles.videoWorkDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             do {
-                let (tmp, resp) = try await session.download(for: r)
-                if let h = resp as? HTTPURLResponse, h.statusCode >= 400 {
-                    DYLiveModel.log("DDCACHE status=\(h.statusCode) host=\(u.host ?? "-") id=\(a.id)")
-                    continue
-                }
-                let dst = Self.fileURL(a.id)
-                try? FileManager.default.removeItem(at: dst)
-                try FileManager.default.moveItem(at: tmp, to: dst)
-                let bytes = ((try? FileManager.default.attributesOfItem(atPath: dst.path)[.size]) as? Int) ?? 0
-                guard bytes > 50_000 else { try? FileManager.default.removeItem(at: dst); continue }
-                entries.removeAll { $0.aweme.id == a.id }
-                entries.append(Entry(aweme: a, watched: false, added: Date().timeIntervalSince1970, bytes: bytes))
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                defer { try? fm.removeItem(at: staging) }
+                let file = try await downloadParallel(url, staging: staging, maximumBytes: Int(Self.sizeCap), fromHead: head)
+                defer { try? fm.removeItem(at: file) }
+                try Task.checkCancellation()
+                guard Self.limit > 0 else { return }
+                let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard bytes > 50_000, bytes <= Int(Self.sizeCap) else { continue }
+                try fm.createDirectory(at: Self.dir, withIntermediateDirectories: true)
+                let destination = Self.fileURL(item.id)
+                guard Self.localURL(item.id) == nil else { return }
+                try fm.moveItem(at: file, to: destination)
+                if let head { try? fm.removeItem(at: head) }
+                entries.removeAll { $0.aweme.id == item.id }
+                entries.append(Entry(aweme: item, watched: watchedIDs.contains(item.id), added: Date().timeIntervalSince1970, bytes: bytes))
                 evict()
                 save()
-                DYLiveModel.log("DDCACHE ok \(a.id) \(bytes / 1024)KB host=\(u.host ?? "-") \(String(format: "%.1f", Date().timeIntervalSince(t0)))s total=\(entries.count)")
+                // 整条下好了：边下边播那份半截的没用了，之后播放 / 补货都直接用这个整条文件
+                DYStreamStore.shared.dropPartial(item.id)
+                DYLiveModel.log("DDCACHE ok \(item.id) \(bytes / 1024)KB host=\(url.host ?? "-") \(String(format: "%.1f", Date().timeIntervalSince(t0)))s total=\(entries.count)")
                 return
             } catch {
-                DYLiveModel.log("DDCACHE fail host=\(u.host ?? "-") \(error.localizedDescription)")
+                if Task.isCancelled { return }
+                DYLiveModel.log("DDCACHE fail host=\(url.host ?? "-") \(error.localizedDescription)")
             }
         }
-        if !Task.isCancelled { failed.insert(a.id) }
+        if head == nil, !Task.isCancelled { failed.insert(item.id) }
+    }
+
+    func beginOfflineBatch() async {
+        manualBatch = true
+        await stopAutomaticWork()
+        _ = DYStorageFiles.removeIfPresent(DYOfflineVideoStore.stagingDirectory)
+    }
+
+    func endOfflineBatch() {
+        manualBatch = false
+    }
+
+    func offlinePlaybackItems() -> (saved: [DYAweme], automatic: [DYAweme]) {
+        // This also works before the actor has restored its in-memory index on launch.
+        let list = Self.readIndex() ?? entries
+        let available = list.filter { Self.automaticURL($0.aweme.id) != nil }
+        return (DYOfflineVideoStore.snapshot(),
+                available.filter { !$0.watched }.map(\.aweme) + available.filter(\.watched).map(\.aweme))
+    }
+
+    func offlineItems() -> [DYAweme] { DYOfflineVideoStore.snapshot() }
+    func removeOfflineItems() -> Bool { DYOfflineVideoStore.removeAll() }
+
+    func refreshOfflineRetention() -> (revision: Int, library: DYOfflineVideoStore.Library) {
+        offlineLibraryRevision += 1
+        return (offlineLibraryRevision, DYOfflineVideoStore.refreshRetention())
+    }
+
+    func recordOfflinePlayback(_ id: String, completed: Bool) -> (revision: Int, library: DYOfflineVideoStore.Library)? {
+        guard let library = DYOfflineVideoStore.recordPlayback(id: id, completed: completed) else { return nil }
+        offlineLibraryRevision += 1
+        return (offlineLibraryRevision, library)
+    }
+
+    func saveOffline(_ video: DYAweme, wifiOnly: Bool = false) async throws {
+        if DYOfflineVideoStore.localURL(video.id) != nil { return }
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        let available = DYOfflineVideoStore.availableBytes() ?? Int.max
+        guard available > 0 else { throw CocoaError(.fileWriteOutOfSpace) }
+        if let file = Self.automaticURL(video.id),
+           (try? await offlinePlayable(file)) == true,
+           Self.automaticURL(video.id) != nil {
+            try Task.checkCancellation()
+            let staging = DYOfflineVideoStore.stagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
+            try DYOfflineVideoStore.save(video, file: file, copying: true, staging: staging)
+            return
+        }
+
+        await waitWhilePlaybackWaiting()
+        for url in downloadURLs(video) {
+            try Task.checkCancellation()
+            let staging = DYOfflineVideoStore.stagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
+            do {
+                let file = try await downloadParallel(url, staging: staging, maximumBytes: available, wifiOnly: wifiOnly)
+                defer { try? fm.removeItem(at: file) }
+                try Task.checkCancellation()
+                let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard bytes > 50_000 else { continue }
+                guard bytes <= available else { throw CocoaError(.fileWriteOutOfSpace) }
+                let stagedVideo = staging.appendingPathComponent("source.mp4")
+                try fm.moveItem(at: file, to: stagedVideo)
+                // 检查下载结果能否独立播放，避免把 CDN 的错误正文当成离线视频。
+                guard try await offlinePlayable(stagedVideo) else { continue }
+                try DYOfflineVideoStore.save(video, file: stagedVideo, copying: false, staging: staging)
+                return
+            } catch {
+                try Task.checkCancellation()
+                if (error as? URLError)?.code == .dataLengthExceedsMaximum
+                    || (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+            }
+        }
+        throw URLError(.cannotDecodeContentData)
+    }
+
+    private func offlinePlayable(_ file: URL) async throws -> Bool {
+        let asset = AVURLAsset(url: file)
+        guard try await asset.load(.isPlayable) else { return false }
+        return try await !asset.loadTracks(withMediaType: .video).isEmpty
+    }
+
+    /// 返回的临时文件由调用方持有。探测文件和每一段下载也各自有清理路径。
+    private func downloadParallel(_ url: URL, staging: URL, maximumBytes: Int, wifiOnly: Bool = false,
+                                  fromHead head: URL? = nil) async throws -> URL {
+        var request = URLRequest(url: url)
+        request.allowsCellularAccess = !wifiOnly
+        DYMedia.headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        var probe = request
+        probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+
+        let (first, response) = try await session.download(for: probe)
+        let http = response as? HTTPURLResponse
+        if http?.statusCode == 200 { return first }
+        try? FileManager.default.removeItem(at: first)
+        guard http?.statusCode == 206 else { throw URLError(.badServerResponse) }
+        let range = http?.value(forHTTPHeaderField: "Content-Range")
+        let total = range?.split(separator: "/").last.flatMap { Int($0) } ?? 0
+        guard total <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
+
+        let headBytes = try head?.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        if headBytes == 0, total <= Self.segmentMinBytes {
+            let (file, response) = try await session.download(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                try? FileManager.default.removeItem(at: file)
+                throw URLError(.badServerResponse)
+            }
+            return file
+        }
+
+        guard total > headBytes else { throw URLError(.badServerResponse) }
+        let session = session
+        let remaining = total - headBytes
+        let count = headBytes == 0 ? Self.segments : min(Self.segments, max(1, remaining / (4 << 20)))
+        let partSize = remaining / count
+        let parts = try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+            for index in 0..<count {
+                let low = headBytes + index * partSize
+                let high = index == count - 1 ? total - 1 : low + partSize - 1
+                var partRequest = request
+                partRequest.setValue("bytes=\(low)-\(high)", forHTTPHeaderField: "Range")
+                let rangedRequest = partRequest
+                group.addTask {
+                    let (file, response) = try await session.download(for: rangedRequest)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    try Task.checkCancellation()
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 206,
+                          http.value(forHTTPHeaderField: "Content-Range")?.lowercased() == "bytes \(low)-\(high)/\(total)",
+                          try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == high - low + 1 else {
+                        throw URLError(.badServerResponse)
+                    }
+                    let part = staging.appendingPathComponent(String(index))
+                    try FileManager.default.moveItem(at: file, to: part)
+                    return (index, part)
+                }
+            }
+            var parts: [(Int, URL)] = []
+            for try await part in group { parts.append(part) }
+            return parts.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+
+        let joined = staging.appendingPathComponent("full")
+        if let head {
+            try FileManager.default.copyItem(at: head, to: joined)
+        } else {
+            FileManager.default.createFile(atPath: joined.path, contents: nil)
+        }
+        let output = try FileHandle(forWritingTo: joined)
+        defer { try? output.close() }
+        if head != nil { _ = try output.seekToEnd() }
+        for part in parts {
+            let input = try FileHandle(forReadingFrom: part)
+            defer { try? input.close() }
+            while let chunk = try input.read(upToCount: 4 << 20), !chunk.isEmpty {
+                try Task.checkCancellation()
+                try output.write(contentsOf: chunk)
+            }
+            try FileManager.default.removeItem(at: part)
+        }
+        guard try output.offset() == UInt64(total) else { throw URLError(.badServerResponse) }
+        return joined
+    }
+
+    /// 边下边播把整条拼齐了：硬链接成正式缓存（同一份数据，不多占空间），以后直接本地播 / 离线看
+    func adoptStreamed(_ item: DYAweme, file: URL, bytes: Int) {
+        let fm = FileManager.default
+        let destination = Self.fileURL(item.id)
+        guard Self.localURL(item.id) == nil, bytes > 50_000 else { return }
+        try? fm.createDirectory(at: Self.dir, withIntermediateDirectories: true)
+        do { try fm.linkItem(at: file, to: destination) } catch {
+            guard (try? fm.copyItem(at: file, to: destination)) != nil else { return }
+        }
+        entries.removeAll { $0.aweme.id == item.id }
+        // 当前条看着看着拼齐的：划到时 markWatched 已记进 watchedIDs，这里直接记成已看；Wi-Fi 整条预下的没看过，进启动秒开池
+        entries.append(Entry(aweme: item, watched: watchedIDs.contains(item.id), added: Date().timeIntervalSince1970, bytes: bytes))
+        evict()
+        save()
+        // .part 和正式缓存的 .mp4 是同一份数据的两个硬链接；不删 .part 的话，正式缓存淘汰这条后数据仍占着盘
+        DYStreamStore.shared.dropPartial(item.id)
     }
 
     func markWatched(_ id: String) {
+        watchedIDs.insert(id)
         guard let i = entries.firstIndex(where: { $0.aweme.id == id }), !entries[i].watched else { return }
         entries[i].watched = true
         save()
     }
 
-    func usage() -> (count: Int, bytes: Int) {
-        (entries.count + heads.count, entries.reduce(0) { $0 + $1.bytes } + heads.reduce(0) { $0 + $1.bytes })
+    /// 非推荐流的播放器（搜索结果、作者作品、分享视频等）里出现过的视频：不是推荐流「待看」，
+    /// 下完入库时也要记成已看，否则重启后会被当成启动秒开池，反复塞回推荐最前面。
+    func markListWatched(_ ids: [String]) {
+        var changed = false
+        for id in ids {
+            watchedIDs.insert(id)
+            guard let i = entries.firstIndex(where: { $0.aweme.id == id }), !entries[i].watched else { continue }
+            entries[i].watched = true
+            changed = true
+        }
+        if changed { save() }
     }
 
-    func clear() -> Int {
-        let bytes = entries.reduce(0) { $0 + $1.bytes } + heads.reduce(0) { $0 + $1.bytes }
-        job?.cancel(); job = nil; jobID = nil
-        entries = []; heads = []
+    private func stopAutomaticWork() async {
+        let pendingJob = job
+        let pendingCompletion = longCompletion
+        pendingJob?.cancel()
+        pendingCompletion?.cancel()
+        await pendingJob?.value
+        await pendingCompletion?.value
+        job = nil
+        jobID = nil
+    }
+
+    func clear() async -> Int {
+        await clearAutomaticCache().bytes
+    }
+
+    func clearForStorage() async -> Bool {
+        await clearAutomaticCache().removed
+    }
+
+    private func clearAutomaticCache() async -> (bytes: Int, removed: Bool) {
+        guard !clearing else { return (0, false) }
+        clearing = true
+        defer { clearing = false }
+        await stopAutomaticWork()
+        failed.removeAll()
+        let heads = Self.headFiles()
+        let headBytes = heads.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        let bytes = entries.reduce(headBytes) { $0 + $1.bytes }
+        let removed = DYStorageFiles.removeIfPresent(Self.dir)
+        // stream 在 dd-videos 里面：先删外层再清边下边播，clearAll 会把 stream 目录重新建好
+        DYStreamStore.shared.clearAll()
+        entries.removeAll { Self.automaticURL($0.aweme.id) == nil }
+        let removedTemporary = DYStorageFiles.removeVideoWork()
+        return (removed ? bytes : 0, removed && removedTemporary)
+    }
+
+    private func prepare() {
+        guard !prepared else { return }
+        prepared = true
+        _ = DYStorageFiles.removeIfPresent(DYStorageFiles.videoWorkDirectory)
+        if !manualBatch { _ = DYStorageFiles.removeIfPresent(DYOfflineVideoStore.stagingDirectory) }
+        // 丢失索引或被中断的写入可能留下未登记的视频。保留可由索引恢复的完整文件。
+        let retained = Set(entries.map { Self.fileURL($0.aweme.id).lastPathComponent }
+                           + [Self.indexURL.lastPathComponent, Self.headIndexURL.lastPathComponent])
         if let files = try? FileManager.default.contentsOfDirectory(at: Self.dir, includingPropertiesForKeys: nil) {
-            for f in files { try? FileManager.default.removeItem(at: f) }
+            for file in files where file.pathExtension != "head" && !retained.contains(file.lastPathComponent)
+                && file.lastPathComponent != DYStreamStore.dir.lastPathComponent {
+                _ = DYStorageFiles.removeIfPresent(file)
+            }
         }
-        return bytes
+    }
+
+    /// 缓存总量超上限时回收：先删看过的，再删最早的；留下最新两条（下一条、下下条正在用）。返回释放的字节数
+    func shrink(freeing need: Int64) -> Int64 {
+        guard !clearing, need > 0 else { return 0 }
+        var freed: Int64 = 0
+        while freed < need, entries.count > 2 {
+            let idx = entries.firstIndex(where: \.watched) ?? 0
+            let e = entries.remove(at: idx)
+            if DYStorageFiles.removeIfPresent(Self.fileURL(e.aweme.id)) { freed += Int64(e.bytes) }
+        }
+        if freed > 0 { save() }
+        return freed
     }
 
     /// 超上限：先删看过的（最早的先删），还超就删最早加进来的
     private func evict() {
+        // 「已看过」最多留 watchedKeep 条，其余先删：看过的缓存没意义，重启也不该再刷到
+        var watched = entries.filter(\.watched).count
+        while watched > Self.watchedKeep, let idx = entries.firstIndex(where: \.watched) {
+            let e = entries.remove(at: idx)
+            try? FileManager.default.removeItem(at: Self.fileURL(e.aweme.id))
+            watched -= 1
+        }
         let lim = max(Self.limit, 0)
-        while entries.count > lim || (entries.count > 1 && entries.reduce(0, { $0 + $1.bytes }) > Self.maxBytes) {
+        while entries.count > lim || entries.reduce(0, { $0 + $1.bytes }) > Self.maxBytes {
             let idx = entries.firstIndex(where: \.watched) ?? 0
             let e = entries.remove(at: idx)
             try? FileManager.default.removeItem(at: Self.fileURL(e.aweme.id))
         }
     }
 
+    /// 启动时回收旧版分段、索引之外的文件和已看过的视频。
+    func purgeWatched() {
+        prepare()
+        let stale = entries.filter(\.watched)
+        for entry in stale { _ = DYStorageFiles.removeIfPresent(Self.fileURL(entry.aweme.id)) }
+        entries.removeAll(where: \.watched)
+        evict()
+        save()
+    }
+
+    /// 清理之前版本留下的头段文件；目前的常规预缓存不再生成这些文件。
+    func purgeHeads() {
+        for head in Self.headFiles() { _ = DYStorageFiles.removeIfPresent(head) }
+        _ = DYStorageFiles.removeIfPresent(Self.headIndexURL)
+    }
+
     private func save() {
         if let d = try? JSONEncoder().encode(entries) { try? d.write(to: Self.indexURL, options: .atomic) }
-    }
-    private func saveHeads() {
-        if let d = try? JSONEncoder().encode(heads) { try? d.write(to: Self.headIndexURL, options: .atomic) }
     }
 }

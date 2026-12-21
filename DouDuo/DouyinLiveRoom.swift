@@ -7,7 +7,9 @@ struct DYLiveStream: Hashable {
     let url: URL
     let quality: String
     let isFLV: Bool
-    var cacheMS: Int32 { isFLV ? 800 : 1500 }
+    /// 水箱开大：弱网下进水管断 1 秒也不至于马上断流。
+    /// 代价是延迟多约 1 秒，直播场景换连贯更重要。
+    var cacheMS: Int32 { isFLV ? 2000 : 2500 }
 }
 
 extension DYLiveRoom {
@@ -33,6 +35,117 @@ extension DYLiveRoom {
     }
 }
 
+/// 进房接口（webcast/room/web/enter）只用来换 H.264 播放线路：匿名直连，不经过隐藏网页、不带登录 cookie。
+/// 2026-11-28 实测：经隐藏网页（带登录 + 页面签名）发出去回 200 空包；只带一个匿名 ttwid 直连则稳定返回，约 0.4 秒。
+/// 只拿流地址，不碰账号，所以就算被风控也牵连不到登录。
+@MainActor
+enum DYLiveEnterClient {
+    private static var ttwid: String?
+    private static var ttwidTask: Task<String?, Never>?
+
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.timeoutIntervalForRequest = 6
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: c)
+    }()
+
+    private static var statsCache: [String: (like: Int?, viewers: String?, total: String?)] = [:]
+    /// 进房接口说已经下播的房间（推荐列表是早先拉的，划到时主播可能已经下播）
+    private static var endedRooms = Set<String>()
+    static func isEnded(webRid: String) -> Bool { !webRid.isEmpty && endedRooms.contains(webRid) }
+    static func cachedStats(webRid: String) -> (like: Int?, viewers: String?, total: String?)? { statsCache[webRid] }
+    static func stats(webRid: String) async -> (like: Int?, viewers: String?, total: String?)? {
+        if let c = statsCache[webRid] { return c }
+        guard let s = await streams(webRid: webRid) else { return nil }
+        let v = (like: s.likeCount, viewers: s.viewers, total: s.totalViewers)
+        statsCache[webRid] = v
+        if statsCache.count > 60 { statsCache.removeAll() ; statsCache[webRid] = v }
+        return v
+    }
+
+    static func streams(webRid: String) async -> DYLiveEnterStreams? {
+        guard !webRid.isEmpty else { return nil }
+        for attempt in 0..<2 {
+            guard let tt = await anonymousTTWID(fresh: attempt > 0) else { return nil }
+            var q = URLComponents(string: "https://live.douyin.com/webcast/room/web/enter/")!
+            q.queryItems = [("aid", "6383"), ("app_name", "douyin_web"), ("live_id", "1"), ("device_platform", "web"),
+                            ("language", "zh-CN"), ("enter_from", "web_live"), ("cookie_enabled", "true"),
+                            ("screen_width", "1440"), ("screen_height", "900"), ("browser_language", "zh-CN"),
+                            ("browser_platform", "MacIntel"), ("browser_name", "Safari"), ("browser_version", "26.0"),
+                            ("channel", "channel_pc_web"), ("enter_source", ""), ("web_rid", webRid)]
+                .map { URLQueryItem(name: $0.0, value: $0.1) }
+            guard let url = q.url else { return nil }
+            var r = URLRequest(url: url)
+            r.setValue(DouyinWeb.userAgent, forHTTPHeaderField: "User-Agent")
+            r.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+            r.setValue("https://live.douyin.com/\(webRid)", forHTTPHeaderField: "Referer")
+            r.setValue("ttwid=\(tt)", forHTTPHeaderField: "Cookie")
+            guard let (data, resp) = try? await session.data(for: r) else { return nil }
+            let http = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            if let s = DYLiveEnterStreams.parse(data) { return s }
+            let status = DYLiveEnterStreams.roomStatus(data)
+            if status == 4 { endedRooms.insert(webRid) }
+            DYLiveModel.log("DDLIVE_H264 why=enter-miss http=\(http) bytes=\(data.count) attempt=\(attempt) status=\(status.map(String.init) ?? "-")")
+            // 空包多半是这个 ttwid 被限了：换一个再试一次；有内容但不是在播的房间就不用再试
+            if !data.isEmpty { return nil }
+        }
+        return nil
+    }
+
+    /// 匿名 ttwid：对直播首页发一次 HEAD 就会下发，进程内复用
+    private static func anonymousTTWID(fresh: Bool) async -> String? {
+        if fresh { ttwid = nil; ttwidTask = nil }
+        if let ttwid { return ttwid }
+        if let ttwidTask { return await ttwidTask.value }
+        let task = Task<String?, Never> {
+            var r = URLRequest(url: URL(string: "https://live.douyin.com/")!)
+            r.httpMethod = "HEAD"
+            r.setValue(DouyinWeb.userAgent, forHTTPHeaderField: "User-Agent")
+            guard let (_, resp) = try? await session.data(for: r), let h = resp as? HTTPURLResponse, let url = h.url else { return nil }
+            var fields: [String: String] = [:]
+            for (k, v) in h.allHeaderFields { fields["\(k)"] = "\(v)" }
+            return HTTPCookie.cookies(withResponseHeaderFields: fields, for: url).first { $0.name == "ttwid" }?.value
+        }
+        ttwidTask = task
+        let value = await task.value
+        ttwidTask = nil
+        ttwid = value
+        if value == nil { DYLiveModel.log("DDLIVE_H264 why=no-ttwid") }
+        return value
+    }
+}
+
+enum DDLogWriter {
+    static let queue = DispatchQueue(label: "douduo.log", qos: .utility)
+    /// 带月-日：问题反馈附带日志时能和提交时间对上（以前只有时分秒，跨天分不清）
+    nonisolated(unsafe) static let formatter: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss"; return f }()
+    nonisolated(unsafe) private static var handle: FileHandle?
+    /// 储存空间页「清理缓存」：删掉诊断日志 ddlog.txt，下次写日志时重建
+    static func clear() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                try? handle?.close()
+                handle = nil
+                let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("ddlog.txt")
+                continuation.resume(returning: DYStorageFiles.removeIfPresent(url))
+            }
+        }
+    }
+
+    static func append(_ line: String) {
+        if handle == nil, let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let url = dir.appendingPathComponent("ddlog.txt")
+            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+            handle = try? FileHandle(forWritingTo: url)
+            handle?.seekToEndOfFile()
+        }
+        handle?.write(Data(line.utf8))
+    }
+}
+
 @MainActor
 final class DYLiveModel: ObservableObject {
     @Published var rooms: [DYLiveRoom] = []
@@ -53,6 +166,11 @@ final class DYLiveModel: ObservableObject {
     private var loadedFollowSession = -1
     private var followedOnly = false
     @Published var clean = false
+    /// 「铺满」：开着时画面和屏幕同方向就裁剪铺满（横对横、竖对竖），关掉一律完整显示。
+    /// 默认开（跟以前竖屏直播在竖屏上默认铺满一致）；记住偏好，预览、进房、换直播间都沿用
+    @Published var fillScreen: Bool = DYVideoFit.storedFillWidth(in: .standard) {
+        didSet { if DYVideoFit.storedFillWidth(in: .standard) != fillScreen { DYVideoFit.setFillWidth(fillScreen, in: .standard) } }
+    }
     @Published var entered = false
     /// 「发现更多」面板展开（在挑直播间）：不播任何直播，免得后台挂着一个还在出声
     var browsing = false
@@ -66,12 +184,24 @@ final class DYLiveModel: ObservableObject {
     static func qualityName(_ q: String) -> String {
         ["ORIGION": "原画", "FULL_HD1": "蓝光", "HD1": "超清", "SD1": "高清", "SD2": "标清"][q] ?? q
     }
+    /// 卡顿降档用：数字越小码率越低。未知档位按最低处理。
+    static func qualityRank(_ q: String?) -> Int {
+        let order = ["ORIGION", "FULL_HD1", "HD1", "SD1", "SD2"]
+        guard let q, let i = order.firstIndex(of: q) else { return 0 }
+        return order.count - i
+    }
     func setQuality(_ q: String?) {
         quality = q
         UserDefaults.standard.set(q, forKey: "douyin_live_quality_v1")
         retry()
     }
-    @Published var muted = false {
+    @Published var muted: Bool = {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["DOUDUO_TEST_MUTE"] == "1"
+        #else
+        false
+        #endif
+    }() {
         didSet {
             vlc.outputMuted = muted
             if !muted, sessionReleased {
@@ -84,18 +214,29 @@ final class DYLiveModel: ObservableObject {
             }
         }
     }
-    let vlc = VLCPlayerController()
+    /// 当前这一路。切到预加载好的下一间时会换成那一路（见「预加载下一间」），所以不是常量。
+    @Published private(set) var vlc = VLCPlayerController()
+    /// 当前这一路自己的画面视图：界面只负责把它挂上去，换台时连视图一起换，已经在出画的画面不用重连
+    private(set) var videoView = VLCPlayerUIView()
     private var requestGeneration = UUID()
     private var loadedRoom: String?
     private var roomRef: DYLiveRoom?
     private var sources: [DYLiveStream] = []
     private var retryTask: Task<Void, Never>?
+    // 弱网自适应：每秒看一次时钟走没走；线路首包探测结果用来卡顿时挑最快的
+    private var stallTask: Task<Void, Never>?
+    private var lastStreamTime: Double = 0
+    private var stallTicks = 0
+    private var lastStallActionAt: Double = 0
+    private var probeResults: [URL: Double] = [:]
+    /// 首包探测本身也吃流量。20 秒内的结果复用，切线路时不再重复打 4 个 1KB 请求。
+    private var lastProbeAt: Double = 0
     private var startedAt = ProcessInfo.processInfo.systemUptime
     private var streamGeneration = UUID()
     private let lifecycleID = UUID()
-    private var visible = false
+    private var visible = false { didSet { syncScreenAwake() } }
     /// 前后台过渡已经开始。重复回调不能再改策略，也不能再重连一次。
-    private var suspended = false
+    private var suspended = false { didSet { syncScreenAwake() } }
     /// 后台声音关闭时，这次进后台已经停掉媒体。回前台必须重开，不能复用。
     private var stoppedForBackground = false
     /// 这次离开前台的墙钟时间。不用会在睡眠中停住的 systemUptime。
@@ -152,19 +293,36 @@ final class DYLiveModel: ObservableObject {
         stop()
     }
 
+    /// 写日志不占主线程：时间戳在调用处取，落盘在后台串行队列（滑动起播那一帧不能做磁盘 IO）
     nonisolated static func log(_ s: String) {
-        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let url = dir.appendingPathComponent("ddlog.txt")
-        let df = DateFormatter(); df.dateFormat = "HH:mm:ss"
-        let line = df.string(from: Date()) + " " + s + "\n"
-        if let h = try? FileHandle(forWritingTo: url) {
-            h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
-        } else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+        let now = Date()
+        DDLogWriter.queue.async {
+            let line = DDLogWriter.formatter.string(from: now) + " " + s + "\n"
+            DDLogWriter.append(line)
+        }
     }
 
     init() {
-        vlc.onProgress = { [weak self] time in
-            guard let self else { return }
+        bind(vlc)
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let v = DYVideoFit.storedFillWidth(in: .standard)
+                if self.fillScreen != v { self.fillScreen = v }
+            }
+        }
+        // 低电量模式 / 发热状态变了：马上按新方式重新安排下一间（两路同时播 ↔ 只截一帧）
+        for name in [Notification.Name.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateWarmNext() }
+            }
+        }
+    }
+
+    /// 回调只认当前这一路：换台后旧的那一路还要 0.6 秒才停，它的就绪 / 出错不能算到新的这一间头上
+    private func bind(_ c: VLCPlayerController) {
+        c.onProgress = { [weak self, weak c] time in
+            guard let self, let c, c === self.vlc else { return }
             if self.suspended {
                 self.reapplyBackgroundMuteIfNeeded()
             } else if self.vlc.mediaPlayer.audio?.isMuted != DYLivePlaybackGate.foregroundOutputMuted(userMuted: self.muted) {
@@ -176,20 +334,26 @@ final class DYLiveModel: ObservableObject {
             self.ready = true
             self.retryTask?.cancel()
             Self.log("DDLIVE_READY room=\(self.loadedRoom ?? "-") elapsed=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - self.startedAt)) videoOut=true")
+            // 这一间出画了再预加载下一间，不跟它抢起播带宽
+            self.updateWarmNext()
         }
-        vlc.onVideoSize = { [weak self] size in
-            guard let self, self.loadedRoom != nil, self.playbackVideoSize != size else { return }
+        c.onVideoSize = { [weak self, weak c] size in
+            guard let self, let c, c === self.vlc, self.loadedRoom != nil, self.playbackVideoSize != size else { return }
             self.playbackVideoSize = size
         }
-        vlc.onError = { [weak self] in
-            guard let self, self.loadedRoom != nil, self.liveCanProgress else { return }
+        c.onError = { [weak self, weak c] in
+            guard let self, let c, c === self.vlc, self.loadedRoom != nil, self.liveCanProgress else { return }
             self.tryNextSource(reason: "decoder/network error", generation: self.streamGeneration)
         }
-        vlc.onEnd = { [weak self] in
-            guard let self, self.loadedRoom != nil, self.liveCanProgress else { return }
+        c.onEnd = { [weak self, weak c] in
+            guard let self, let c, c === self.vlc, self.loadedRoom != nil, self.liveCanProgress else { return }
             self.playbackError = "直播已结束或连接中断，可重试或上滑换台"
             self.ready = false
         }
+    }
+
+    private func unbind(_ c: VLCPlayerController) {
+        c.onProgress = nil; c.onVideoSize = nil; c.onError = nil; c.onEnd = nil; c.onMediaAssigned = nil
     }
 
     func load(_ bridge: DouyinBridge, reset: Bool = false) async {
@@ -229,7 +393,9 @@ final class DYLiveModel: ObservableObject {
     }
 
     func play(_ room: DYLiveRoom?) {
-        guard let room else { return }
+        guard var room else { return }
+        // 列表里同一间可能还是 H.265 的旧数据（重新拉列表、从推荐卡片进来）：用换好的 H.264 版本
+        if !room.hasFLV, let upgraded = h264.upgraded(room.id, now: Date()) { room = upgraded }
         roomRef = room
         let restart = loadedRoom != room.id || DYLivePlaybackGate.shouldRestartSameRoom(
             state: playbackState(), ready: ready, hasMedia: vlc.mediaPlayer.media != nil)
@@ -247,13 +413,330 @@ final class DYLiveModel: ObservableObject {
             return
         }
         guard restart else { return }
-        loadedRoom = room.id
-        sources = room.liveStreams
-        // 选了清晰度就把它排最前，起不来才退回其他档。全局清晰度跨直播间保留。
-        if let q = quality, sources.contains(where: { $0.quality == q }) {
-            sources = sources.filter { $0.quality == q } + sources.filter { $0.quality != q }
+        // 下一间已经预加载好：直接接过那一路（画面已经在出），跟刷视频一样一划就有
+        if warm?.roomID == room.id, adoptWarm(room) { return }
+        // 只有 H.265 线路：先问进房接口要 H.264 FLV（约 0.3 秒），比直接起 H.265 HLS（4–7 秒）快得多
+        switch h264.next(room.id, wanted: needsH264(room), now: Date()) {
+        case .play: break
+        case .request:
+            requestH264(room)
+            holdForH264(room)
+            return
+        case .wait:
+            holdForH264(room)
+            return
         }
+        holdingH264 = nil
+        loadedRoom = room.id
+        sources = orderedSources(room)
         startCurrentSource()
+    }
+
+    /// 选了清晰度就把它排最前，起不来才退回其他档。全局清晰度跨直播间保留。
+    private func orderedSources(_ room: DYLiveRoom) -> [DYLiveStream] {
+        let all = room.liveStreams
+        guard let q = quality, all.contains(where: { $0.quality == q }) else { return all }
+        return all.filter { $0.quality == q } + all.filter { $0.quality != q }
+    }
+
+    // MARK: 预加载下一间（同推荐流里的 DYFeedLiveWarm）
+
+    /// 官方直播划过去几乎零延迟：下一间早就连上、解码好了。这里也一样——当前这间出画后，
+    /// 用第二个播放器把下一间静音（音量 0）播在窗口最底层看不见的地方；划过去时把那一路连同画面视图一起接过来。
+    /// 以前只有一个播放器，每划一次都要停掉重连（H.264 FLV 也要 0.4–1.8 秒）。
+    private struct WarmSlot {
+        let roomID: String
+        let source: DYLiveStream
+        let controller: VLCPlayerController
+        let view: VLCPlayerUIView
+        let startedAt: CFTimeInterval
+        /// preview 模式：只播到第一帧截图就停，不留着给划过去接手
+        let preview: Bool
+    }
+    private var warm: WarmSlot?
+    private var warmKeeper: Task<Void, Never>?
+    private var warmCap: Task<Void, Never>?
+    /// 现在用哪种预加载（见 DYLivePreloadPolicy）：低电量 / 用流量 / 发热时只截一帧，其余两路同时播
+    var preloadMode: DYLivePreloadMode {
+        #if DEBUG
+        if let m = ProcessInfo.processInfo.environment["DOUDUO_LIVE_PRELOAD"].flatMap(DYLivePreloadMode.init(rawValue:)) { return m }
+        #endif
+        return DYLivePreloadPolicy.mode(lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                        cellular: DYNetPath.shared.cellular,
+                                        thermal: ProcessInfo.processInfo.thermalState.rawValue)
+    }
+
+    /// preview 模式截到的各间画面：划过去（以及划的过程中）先显示它，出画后由真画面盖过
+    @Published private(set) var previewFrames: [String: UIImage] = [:]
+    private var previewAt: [String: Date] = [:]
+
+    func previewFrame(for id: String) -> UIImage? {
+        guard let at = previewAt[id], Date().timeIntervalSince(at) < DYLivePreloadPolicy.previewShowSeconds else { return nil }
+        return previewFrames[id]
+    }
+
+    private func previewFresh(_ id: String) -> Bool {
+        previewAt[id].map { Date().timeIntervalSince($0) < DYLivePreloadPolicy.previewFreshSeconds } ?? false
+    }
+
+    /// 省流量用流量时、VLC 停播积压、线程吃紧时都不预加载（同推荐流）
+    private var warmAllowed: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["DOUDUO_LIVE_NOWARM"] == "1" { return false }
+        #endif
+        return !DYStream.saving && VLCPlayerCensus.releaseBacklog < 2 && !DYThreadGuard.pressured
+    }
+
+    /// 下一间（往上滑看到的那间）。还在等进房接口换 H.264 的先不预加载，换好后 warmNeighbors 会再叫一次。
+    private func warmTarget() -> (DYLiveRoom, DYLiveStream)? {
+        guard visible, !suspended, !browsing, ready, warmAllowed,
+              UIApplication.shared.applicationState == .active,
+              let id = currentID, loadedRoom == id,
+              let i = rooms.firstIndex(where: { $0.id == id }), rooms.indices.contains(i + 1) else { return nil }
+        var next = rooms[i + 1]
+        if !next.hasFLV, let up = h264.upgraded(next.id, now: Date()) { next = up }
+        if needsH264(next) { return nil }
+        guard let source = orderedSources(next).first else { return nil }
+        return (next, source)
+    }
+
+    func updateWarmNext() {
+        guard let (room, source) = warmTarget() else {
+            // 当前这间还在起播时别丢掉已经预加载好的（可能马上就划过去）；其余情况才放掉
+            if !ready || !visible || suspended || browsing { return }
+            releaseWarm(reason: "no-target")
+            return
+        }
+        let mode = preloadMode
+        if let w = warm, w.roomID == room.id, w.preview == (mode == .preview) { return }
+        if mode == .preview, previewFresh(room.id) {
+            if warm != nil { releaseWarm(reason: "preview-fresh") }
+            return
+        }
+        releaseWarm(reason: "switch")
+        guard let window = Self.keyWindow else { return }
+        let c = VLCPlayerController()
+        c.outputMuted = false
+        let v = VLCPlayerUIView(frame: window.bounds)
+        v.controller = c
+        v.fillWidth = fillScreen   // 跟当前这一路同一个铺满设置，接手时画面不跳
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // 窗口最底层：被整个界面盖住看不见，但在视图树里、有尺寸，VLC 照常解码出画
+        window.insertSubview(v, at: 0)
+        c.boundSurface = v
+        c.mediaPlayer.drawable = v
+        c.play(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
+        c.mediaPlayer.audio?.volume = 0
+        warm = WarmSlot(roomID: room.id, source: source, controller: c, view: v, startedAt: CACurrentMediaTime(),
+                        preview: mode == .preview)
+        Self.log("DDLIVEWARM2 start room=\(room.id.suffix(6)) q=\(source.quality) flv=\(source.isFLV) mode=\(mode.rawValue)")
+        // 音量 0 而不是静音：静音会停掉音频输出，接过来时要重开、声音晚一截（同 DYFeedLiveWarm）。
+        // 音频输出建好前设音量无效，前 3 秒每 30ms 盯一次
+        warmKeeper?.cancel()
+        warmKeeper = Task { @MainActor [weak c] in
+            let t0 = CACurrentMediaTime()
+            while !Task.isCancelled {
+                guard let audio = c?.mediaPlayer.audio else { break }
+                if audio.volume != 0 { audio.volume = 0 }
+                if audio.isMuted { audio.isMuted = false }
+                try? await Task.sleep(for: .milliseconds(CACurrentMediaTime() - t0 < 3 ? 30 : 200))
+            }
+        }
+        warmCap?.cancel()
+        let roomID = room.id
+        if mode == .preview {
+            warmCap = Task { @MainActor [weak self] in await self?.capturePreview(roomID: roomID, controller: c) }
+        } else {
+            warmCap = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(DYLivePreloadPolicy.fullMaxSeconds))
+                guard !Task.isCancelled else { return }
+                self?.releaseWarm(reason: "cap")
+            }
+        }
+    }
+
+    /// preview：等到第一帧，截一张就停（每间只播约 1 秒，不再持续下载、解码）。
+    /// 停在这间久了画面会变旧，过一阵再叫一次 updateWarmNext，旧了就重截。
+    private func capturePreview(roomID: String, controller c: VLCPlayerController) async {
+        let t0 = CACurrentMediaTime()
+        while !Task.isCancelled, warm?.controller === c, CACurrentMediaTime() - t0 < DYLivePreloadPolicy.previewProbeSeconds {
+            if c.mediaPlayer.hasVideoOut, c.videoSize.width > 0, c.current > 0 { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard !Task.isCancelled, warm?.controller === c else { return }
+        guard c.mediaPlayer.hasVideoOut, c.videoSize.width > 0 else {
+            releaseWarm(reason: "preview-timeout")
+            return
+        }
+        let image = await Self.snapshot(c)
+        guard warm?.controller === c else { return }
+        let ms = Int((CACurrentMediaTime() - t0) * 1000)
+        if let image {
+            previewFrames[roomID] = image
+            previewAt[roomID] = Date()
+            // 只留最近几间
+            while previewAt.count > 8, let oldest = previewAt.min(by: { $0.value < $1.value })?.key {
+                previewAt[oldest] = nil
+                previewFrames[oldest] = nil
+            }
+        }
+        Self.log("DDLIVEWARM2 preview room=\(roomID.suffix(6)) ok=\(image != nil ? 1 : 0) after=\(ms)ms")
+        releaseWarm(reason: image == nil ? "preview-miss" : "preview-done")
+        guard image != nil else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(DYLivePreloadPolicy.previewFreshSeconds + 1))
+            self?.updateWarmNext()
+        }
+    }
+
+    private static let snapshotQueue = DispatchQueue(label: "douduo.live.preview", qos: .userInitiated)
+
+    /// 截当前画面。VLCKit 截不到图时会直接 @throw NSException（见 DYLiveAmbient），交给 DDTryObjC 接住当没截到。
+    private static func snapshot(_ c: VLCPlayerController) async -> UIImage? {
+        guard let mp = c.mediaPlayer else { return nil }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("dd-live-preview-\(UUID().uuidString).png").path
+        return await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
+            snapshotQueue.async {
+                var reason: NSString?
+                let ok = DDTryObjC({ mp.saveVideoSnapshot(at: path, withWidth: 720, andHeight: 0) }, &reason)
+                // 先整份读进内存再删文件（UIImage(contentsOfFile:) 是延迟读的）；解码也放在后台
+                let image = ok ? (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap(UIImage.init(data:)).map { $0.preparingForDisplay() ?? $0 } : nil
+                try? FileManager.default.removeItem(atPath: path)
+                cont.resume(returning: image)
+            }
+        }
+    }
+
+    func releaseWarm(reason: String) {
+        warmKeeper?.cancel(); warmKeeper = nil
+        warmCap?.cancel(); warmCap = nil
+        guard let w = warm else { return }
+        warm = nil
+        Self.log("DDLIVEWARM2 drop room=\(w.roomID.suffix(6)) reason=\(reason) after=\(Int((CACurrentMediaTime() - w.startedAt) * 1000))ms")
+        DYFeedLiveWarm.dispose(DYFeedLiveWarm.Handle(roomID: w.roomID, controller: w.controller, view: w.view))
+    }
+
+    /// 划到预加载好的那间：接过那一路当当前播放器。那一路坏了（出错 / 已结束）返回 false，照常现连。
+    private func adoptWarm(_ room: DYLiveRoom) -> Bool {
+        guard let w = warm, w.roomID == room.id else { return false }
+        warm = nil
+        warmKeeper?.cancel(); warmKeeper = nil
+        warmCap?.cancel(); warmCap = nil
+        let state = w.controller.mediaPlayer.state
+        let warmHasFrame = w.controller.mediaPlayer.hasVideoOut && w.controller.current > 0
+        // preview 那一路本来马上就要停，还没出画就不接，照常现连（屏幕上先垫着截到的画面）
+        guard state != .error, state != .ended, state != .stopped, !(w.preview && !warmHasFrame) else {
+            Self.log("DDLIVEWARM2 drop room=\(w.roomID.suffix(6)) reason=broken state=\(state.rawValue)")
+            DYFeedLiveWarm.dispose(DYFeedLiveWarm.Handle(roomID: w.roomID, controller: w.controller, view: w.view))
+            return false
+        }
+        retryTask?.cancel()
+        holdingH264 = nil
+        // 旧的那一路：立刻无声，0.6 秒后再停、停完再留 10 秒才放（防主线程析构卡死，见 DYFeedLiveWarm）
+        let old = vlc
+        unbind(old)
+        old.cancelInterruptionRebuild()
+        DYFeedLiveWarm.stopLater(old)
+        w.view.removeFromSuperview()
+        vlc = w.controller
+        videoView = w.view
+        bind(vlc)
+        loadedRoom = room.id
+        sources = [w.source] + orderedSources(room).filter { $0.url != w.source.url }
+        streamGeneration = UUID()
+        startedAt = ProcessInfo.processInfo.systemUptime
+        playbackError = nil
+        playbackVideoSize = vlc.videoSize
+        if activatePlaybackSession() { sessionReleased = false }
+        let mute = DYLivePlaybackGate.foregroundOutputMuted(userMuted: muted)
+        vlc.outputMuted = mute
+        vlc.mediaPlayer.audio?.isMuted = mute
+        vlc.mediaPlayer.audio?.volume = mute ? 0 : 100
+        let hasFrame = vlc.mediaPlayer.hasVideoOut && vlc.current > 0
+        ready = hasFrame
+        if !hasFrame { armSourceTimeout(generation: streamGeneration, flv: w.source.isFLV) }
+        Self.log("DDLIVEPLAY room=\(room.id) protocol=\(w.source.isFLV ? "FLV" : "HLS") q=\(w.source.quality) warm=1 warmed=\(Int((CACurrentMediaTime() - w.startedAt) * 1000))ms frame=\(hasFrame)")
+        if hasFrame { Self.log("DDLIVE_READY room=\(room.id) elapsed=0.000 videoOut=true warm=1") }
+        return true
+    }
+
+    private static var keyWindow: UIWindow? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first { $0.isKeyWindow }
+    }
+
+    // MARK: H.265 → H.264（见 DYLiveH264Upgrade）
+
+    private var h264 = DYLiveH264Upgrade<DYLiveRoom>()
+    /// 正在等进房接口的那一间：期间不起任何线路
+    private var holdingH264: String?
+
+    private func needsH264(_ room: DYLiveRoom) -> Bool {
+        #if DEBUG
+        let env = ProcessInfo.processInfo.environment
+        if env["DOUDUO_LIVEMOCK"] == "1" || env["DOUDUO_LIVE_HLS"] == "1" { return false }
+        #endif
+        return DYLiveH264Upgrade<DYLiveRoom>.wanted(hasFLV: room.hasFLV, hasHLS: !room.hls.isEmpty, webRid: room.webRid)
+    }
+
+    private func requestH264(_ room: DYLiveRoom) {
+        let id = room.id, rid = room.webRid
+        h264.begin(id)
+        let start = ProcessInfo.processInfo.systemUptime
+        Task { [weak self] in
+            let streams = await DYLiveEnterClient.streams(webRid: rid)
+            guard let self else { return }
+            // 只认同一间、确实给了 H.264 FLV 的结果；其余照原线路播
+            let merged = streams.flatMap { s -> DYLiveRoom? in
+                guard s.id == id, !s.flv.isEmpty else { return nil }
+                var r = room
+                r.flv = s.flv
+                r.hls = s.hls.isEmpty ? room.hls : s.hls
+                r.def = s.def ?? room.def
+                return r
+            }
+            self.h264.finish(id, room: merged, now: Date())
+            Self.log("DDLIVE_H264 room=\(id) ok=\(merged != nil ? 1 : 0) elapsed=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - start))")
+            let wasHolding = self.holdingH264 == id
+            if wasHolding { self.holdingH264 = nil }
+            guard let merged else {
+                // 换不到：照原来的 H.265 线路播
+                if wasHolding, self.roomRef?.id == id { self.play(self.roomRef) }
+                return
+            }
+            if let i = self.rooms.firstIndex(where: { $0.id == id }), !self.rooms[i].hasFLV { self.rooms[i] = merged }
+            if self.roomRef?.id == id {
+                // 还在等，或等超时先起了 HLS 但还没出画：换成 FLV。已经出画就不打断。
+                if wasHolding || !self.ready {
+                    self.loadedRoom = nil
+                    self.play(merged)
+                }
+            } else {
+                self.warmNeighbors()
+            }
+        }
+    }
+
+    /// 停掉上一间、先不起这一间，等进房接口；最多等 `waitLimit`，超时照原线路播。
+    private func holdForH264(_ room: DYLiveRoom) {
+        guard holdingH264 != room.id else { return }
+        retryTask?.cancel()
+        streamGeneration = UUID()
+        loadedRoom = nil
+        vlc.stop()
+        ready = false
+        playbackError = nil
+        holdingH264 = room.id
+        let id = room.id
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(DYLiveH264Upgrade<DYLiveRoom>.waitLimit))
+            guard let self, self.holdingH264 == id, self.h264.giveUp(id) else { return }
+            self.holdingH264 = nil
+            Self.log("DDLIVE_H264 room=\(id) wait-timeout")
+            if self.roomRef?.id == id { self.play(self.roomRef) }
+        }
     }
 
     /// 滑到另一间时先撤掉上一间的就绪状态，避免旧画面被当成这一间已经播出。
@@ -292,7 +775,13 @@ final class DYLiveModel: ObservableObject {
             interrupted: audioInterrupted)
     }
 
+    /// 直播间在前台出画时保持屏幕常亮
+    private func syncScreenAwake() {
+        DDScreenAwake.set(lifecycleID, awake: visible && !suspended)
+    }
+
     private func suspendForBackground() {
+        releaseWarm(reason: "background")
         let reason = DDPlayback.shared.pauseReason
         if reason == .inactive || !visible { return }
         if reason == .cover {
@@ -446,7 +935,9 @@ final class DYLiveModel: ObservableObject {
             vlc.pause()
             vlc.outputMuted = true
             vlc.mediaPlayer.audio?.isMuted = true
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            DDAudioSessionGuard.allowDeactivate {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         case .ended:
             let applicationActive = UIApplication.shared.applicationState == .active
             guard audioInterrupted, DDPlayback.shared.appIsActive || applicationActive else { return }
@@ -508,12 +999,16 @@ final class DYLiveModel: ObservableObject {
         }
         vlc.replace(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
         Self.log("DDLIVEPLAY room=\(loadedRoom ?? "-") protocol=\(source.isFLV ? "FLV" : "HLS") q=\(source.quality) cache=\(source.cacheMS) drawable=\(vlc.mediaPlayer.drawable != nil) session=\(sessionOK ? 1 : 0)")
+        stallTicks = 0
+        lastStreamTime = 0
+        armStallWatch(generation: generation)
+        probeSources(generation: generation)
     }
 
     @discardableResult
     private func activatePlaybackSession() -> Bool {
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try AVAudioSession.sharedInstance().setActive(true)
             return true
         } catch {
@@ -523,12 +1018,114 @@ final class DYLiveModel: ObservableObject {
 
     private func armSourceTimeout(generation: UUID, flv: Bool) {
         retryTask?.cancel()
+        // 已经探到最快首包 >1s，说明这条网确实慢：起播预算放宽 2 秒。
+        // 否则慢但能出的线路会被硬超时掐掉，再切下一条只会更抢带宽。
+        let slowNetwork = (probeResults.values.min() ?? 0) > 1.0
+        let budget = flv ? (slowNetwork ? 8 : 6) : (slowNetwork ? 12 : 10)
         retryTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(flv ? 6 : 10)) } catch { return }
+            do { try await Task.sleep(for: .seconds(budget)) } catch { return }
             guard let self else { return }
             guard DYLivePlaybackGate.acceptEvent(currentGeneration: self.streamGeneration, eventGeneration: generation, ownerRoomID: self.loadedRoom, eventRoomID: self.loadedRoom),
                   !self.ready, self.liveCanProgress else { return }
             self.tryNextSource(reason: "startup timeout", generation: generation)
+        }
+    }
+
+    /// 弱网看门狗：播放中时钟连续 3 秒不走（缓冲见底），就按探测结果切最快的低档线路。
+    /// 上面那套起播超时只管开头，这里管播放中途；只认仍在播放的当前路。
+    private func armStallWatch(generation: UUID) {
+        stallTask?.cancel()
+        stallTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                self.checkStall(generation: generation)
+            }
+        }
+    }
+
+    private func checkStall(generation: UUID) {
+        guard generation == streamGeneration, ready, liveCanProgress else {
+            stallTicks = 0
+            return
+        }
+        // 补一个原来看不见的死法：卡在 buffering 时 state 不是 playing，
+        // 上面的时钟检测直接返回，播放器能一直转圈。时钟 6 秒不前进就按卡顿处理。
+        if vlc.mediaPlayer.state == .buffering,
+           let age = vlc.lastAdvanceAge, age > 6 {
+            stallTicks = 0
+            handleStall()
+            return
+        }
+        guard vlc.mediaPlayer.state == .playing else {
+            stallTicks = 0
+            return
+        }
+        let t = Double(vlc.mediaPlayer.time.intValue) / 1000.0
+        guard t > 0 else { return }   // 个别流不报时间，不能拿它判活
+        if lastStreamTime > 0, t - lastStreamTime < 0.25 {
+            stallTicks += 1
+            Self.log("DDSTALL tick=\(stallTicks) t=\(String(format: "%.1f", t)) q=\(sources.first?.quality ?? "-")")
+            if stallTicks >= 3 {
+                stallTicks = 0
+                handleStall()
+            }
+        } else {
+            stallTicks = 0
+        }
+        lastStreamTime = t
+    }
+
+    /// 卡顿时换线路：优先同档或更低档里首包最快的；15 秒冷却，防止来回抖。
+    private func handleStall() {
+        guard liveCanProgress, sources.count > 1 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastStallActionAt > 15 else { return }
+        lastStallActionAt = now
+        let currentRank = Self.qualityRank(sources.first?.quality)
+        var candidates = Array(sources.dropFirst()).filter { Self.qualityRank($0.quality) <= currentRank }
+        if candidates.isEmpty { candidates = Array(sources.dropFirst()) }
+        candidates.sort { a, b in
+            let pa = probeResults[a.url] ?? 9
+            let pb = probeResults[b.url] ?? 9
+            // 首包时间只差 0.2s 内，优先 FLV：HLS 还得再拉一次分片才出画。
+            if abs(pa - pb) <= 0.2, a.isFLV != b.isFLV { return a.isFLV }
+            return pa < pb
+        }
+        guard let pick = candidates.first else { return }
+        sources.removeAll { $0 == pick }
+        sources.insert(pick, at: 0)
+        Self.log("DDSTALL → switch q=\(pick.quality) flv=\(pick.isFLV) probe=\(String(format: "%.2f", probeResults[pick.url] ?? -1))s")
+        startCurrentSource()
+    }
+
+    /// 后台量各线路首包耗时：只读 1KB 就取消，不改变起播顺序；卡顿时才知道哪条更快。
+    private func probeSources(generation: UUID) {
+        let candidates = Array(sources.prefix(4))
+        guard !candidates.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // 20 秒内的探测结果还有效，别在弱网里反复用探测请求跟正片抢带宽。
+        guard now - lastProbeAt > 20 || probeResults.count < 2 else { return }
+        lastProbeAt = now
+        for source in candidates {
+            var req = URLRequest(url: source.url, timeoutInterval: 2.5)
+            for (k, v) in DYMedia.liveHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+            let start = ProcessInfo.processInfo.systemUptime
+            let task = Self.warmSession.dataTask(with: req) { [weak self] data, resp, _ in
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard (code == 200 || code == 206), let data, !data.isEmpty else { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, generation == self.streamGeneration else { return }
+                        self.probeResults[source.url] = elapsed
+                        Self.log("DDPROBE q=\(source.quality) flv=\(source.isFLV) \(String(format: "%.2f", elapsed))s")
+                    }
+                }
+            }
+            task.resume()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { task.cancel() }
         }
     }
 
@@ -574,6 +1171,8 @@ final class DYLiveModel: ObservableObject {
         Self.log("DDLIVE_ENTER room=\(currentID ?? "-") reused=true")
     }
     func leaveRoom() {
+        // 退出直播间就把方向锁收回竖屏：横屏是直播间的局部状态，不能跟到推荐页。
+        DYLiveOrientation.shared.exit()
         guard visit.followed, let saved = savedFeed else {
             entered = false; clean = false
             Self.log("DDLIVE_LEAVE room=\(currentID ?? "-") reused=true")
@@ -608,7 +1207,10 @@ final class DYLiveModel: ObservableObject {
         stoppedForBackground = false
         audioInterrupted = false
         sessionReleased = false
-        retryTask?.cancel(); streamGeneration = UUID()
+        retryTask?.cancel(); stallTask?.cancel(); streamGeneration = UUID()
+        probeResults.removeAll(); lastProbeAt = 0; stallTicks = 0; lastStreamTime = 0; lastStallActionAt = 0
+        holdingH264 = nil
+        releaseWarm(reason: "stop")
         vlc.cancelInterruptionRebuild()
         loadedRoom = nil; vlc.stop(); ready = false
     }
@@ -640,6 +1242,11 @@ final class DYLiveModel: ObservableObject {
         entered = true
         clean = false
         fetchedAt = Date()
+        if let h = DYFeedLiveWarm.shared.takeEntering(room.id) {
+            warm = WarmSlot(roomID: room.id, source: h.source, controller: h.controller, view: h.view,
+                            startedAt: CACurrentMediaTime(), preview: false)
+            Self.log("DDLIVE_ENTER handoff room=\(room.id.suffix(6))")
+        }
         play(room)
     }
 
@@ -663,6 +1270,11 @@ final class DYLiveModel: ObservableObject {
     func warmNeighbors() {
         guard let id = currentID, let i = rooms.firstIndex(where: { $0.id == id }) else { return }
         let ids = [i + 1, i + 2, i - 1].filter { rooms.indices.contains($0) }
+        // 相邻几间提前换好 H.264 FLV：滑过去时不用再等进房接口
+        let now = Date()
+        for idx in [i] + ids where h264.next(rooms[idx].id, wanted: needsH264(rooms[idx]), now: now) == .request {
+            requestH264(rooms[idx])
+        }
         for idx in ids {
             guard let source = rooms[idx].liveStreams.first, warmed.insert(source.url).inserted else { continue }
             if warmed.count > 40 { warmed.removeAll() }
@@ -678,6 +1290,7 @@ final class DYLiveModel: ObservableObject {
             // FLV 是无尽流：拿到首包就够，最多 3 秒后取消，别一直占着 CDN 连接。
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) { task.cancel() }
         }
+        updateWarmNext()
     }
     private static let warmSession: URLSession = {
         let c = URLSessionConfiguration.ephemeral
@@ -934,10 +1547,23 @@ private let ddLiveCategories: [DYLiveCategory] = [
     .init(id: "exercise", name: "运动", kind: .partition(.init(id: "108", type: "4", name: "运动"))),
 ]
 
+@available(iOS 27.1, *)
+private func dyLiveHingeStatus(_ hinge: DeviceHinge?) -> DYLiveHingeStatus {
+    guard let hinge else { return .unsupported }
+    if hinge.status == .closed { return .closed }
+    if hinge.status == .partiallyOpen { return .partiallyOpen }
+    if hinge.status == .fullyOpen { return .fullyOpen }
+    return .unsupported
+}
+
 private extension View {
     @ViewBuilder
     func onLiveHingeChange(_ apply: @escaping (DYLiveHingeStatus) -> Void) -> some View {
-        self
+        if #available(iOS 27.1, *) {
+            onHingeChange { _, context in apply(dyLiveHingeStatus(context.hinge)) }
+        } else {
+            self
+        }
     }
 
     func placed(in pane: CGRect) -> some View {
@@ -953,6 +1579,55 @@ private func livePane(_ requested: CGRect, fallback: CGSize) -> CGRect {
 }
 
 /// 预览和直播间共用同一个 drawable / VLC，不用网页开第二套播放器。
+/// 直播画面的挂载点：挂的是当前这一路自己的画面视图（不是每次新建）。
+/// 换到预加载好的下一间时，那一路的视图已经在出画，直接搬进来，不用重新挂 drawable、不用重连。
+/// 其余行为同 VLCPlayerSurface：drawable 丢了才补挂，页面拆掉时摘掉 drawable。
+struct DYLiveVideoHost: UIViewRepresentable {
+    let controller: VLCPlayerController
+    let view: VLCPlayerUIView
+    var fillWidth: Bool = true
+    var letterbox: UIColor? = nil
+
+    func makeUIView(context: Context) -> UIView {
+        let box = UIView()
+        box.clipsToBounds = true
+        box.backgroundColor = .clear
+        box.isUserInteractionEnabled = false
+        mount(in: box)
+        return box
+    }
+
+    func updateUIView(_ box: UIView, context: Context) { mount(in: box) }
+
+    private func mount(in box: UIView) {
+        if view.superview !== box {
+            for old in box.subviews { old.removeFromSuperview() }
+            view.removeFromSuperview()
+            view.frame = box.bounds
+            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            box.addSubview(view)
+        }
+        view.controller = controller
+        view.fillWidth = fillWidth
+        view.backgroundColor = letterbox ?? .black
+        view.isUserInteractionEnabled = false
+        controller.boundSurface = view
+        if !controller.blocksSurfaceAttachment, controller.mediaPlayer.drawable == nil {
+            controller.mediaPlayer.drawable = view
+            controller.drawableAttached()   // drawable 就绪后才真正 play，避免「有声无画」
+        }
+        view.applyFill()
+    }
+
+    static func dismantleUIView(_ box: UIView, coordinator: ()) {
+        for case let v as VLCPlayerUIView in box.subviews {
+            if let c = v.controller, c.mediaPlayer.drawable as? UIView === v { c.mediaPlayer.drawable = nil }
+            if v.controller?.boundSurface === v { v.controller?.boundSurface = nil }
+            v.removeFromSuperview()
+        }
+    }
+}
+
 
 /// 简洁 / 极简模块菜单发给直播页的一次性动作。token 变化才会再次触发。
 struct DYLiveModuleRequest: Equatable {
@@ -995,12 +1670,20 @@ struct DYLiveFeed: View {
     var moduleRequest: DYLiveModuleRequest? = nil
     /// 默认模式保留左上角「发现更多 / 正在直播」。简洁和极简只从模块菜单进入。
     var classicPreviewChrome: Bool = true
+    var onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil
+    var onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
     @StateObject private var chat = DYLiveChat()
     @State private var draft = ""
     @State private var sending = false
+    /// 输入框还没连上时先排队的文字：连通后自动发出去，不用让用户干等 15 秒再打一遍
+    @State private var queuedSend: String?
+    /// 表情面板（跟官网直播间输入框的「小表情」一样：点一下把 [名称] 插进输入框）
+    @State private var emojiOpen = false
     @State private var sendError: String?
     @State private var showCategories = false
     @State private var showFollowLive = false
+    /// 直播间里点了主播：打开原生主播主页
+    @State private var liveAuthor: DYAweme.Author?
     /// 「发现更多」只放分类。关注开播走旁边的「关注直播」。
     @State private var showDiscover = false
     /// 关注主播头像条：默认收起，只显示「N 位正在直播」胶囊；点胶囊展开，选了主播或离开直播页就收起。
@@ -1019,7 +1702,9 @@ struct DYLiveFeed: View {
     @State private var viewportMinY: CGFloat = 0
     @State private var viewportMaxY: CGFloat = 0
     @AppStorage("douyin_danmaku_v1") private var danmakuOn = true
-    @State private var tick = 0
+    /// 横屏飞过式弹幕的单独开关：关掉后横屏干脆不显示评论，不退回左侧那一列。
+    @AppStorage(DYLetterboxFill.key) private var letterboxBlur = DYLetterboxFill.defaultOn
+    @Environment(\.dyHingeClosed) private var hingeClosedRoot
     /// 系统只通过 onHingeChange 给出开合。没收到回调前保持不支持，继续整屏。
     @State private var hingeStatus: DYLiveHingeStatus = .unsupported
     @State private var layoutMemory = DYLiveAdaptiveMemory.empty
@@ -1050,7 +1735,8 @@ struct DYLiveFeed: View {
             let shown = layout.shown
             let placement = layoutTogglePlacement(stable: layout.stable.decision, in: geo)
             // 整屏仍按竖屏铺满。只有桌面模式把横屏画面放到状态栏下面，并贴住上窗格底边。
-            let fillWidth = shown.layout == .existing && currentRoom?.portrait == true && geo.size.height > geo.size.width * 1.2
+            // 铺满完全听按钮的：开着就铺满，方向不同（横屏放竖屏 / 竖屏放横屏）由 DYVideoFit.vlcScale 自己不铺
+            let fillWidth = model.fillScreen
             let videoFrame = shown.layout == .layoutA
                 ? DYLiveLayoutAVideo.frame(
                     in: shown.video,
@@ -1058,15 +1744,39 @@ struct DYLiveFeed: View {
                     safeTop: inset(geo.safeAreaInsets.top, screenInsets.top))
                 : shown.video
             ZStack {
-                Color.black
-                VLCPlayerSurface(controller: model.vlc, fillWidth: fillWidth)
-                    .frame(width: videoFrame.width, height: videoFrame.height)
-                    .position(x: videoFrame.midX, y: videoFrame.midY)
+                (shown.layout == .existing && model.rooms.isEmpty ? Color.ddBackground : Color.black)
+                if shown.layout == .existing, letterboxBlur {
+                    DYCoverBackdrop(url: currentRoom?.cover.flatMap(URL.init(string:)))
+                        .frame(width: videoFrame.width, height: videoFrame.height)
+                        .position(x: videoFrame.midX, y: videoFrame.midY)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("live.letterbox.cover")
+                }
+                // 画面层缩到画面本身大小：VLC 渲染层的留边不透明，按整格铺开再左贴边时会在另一侧留下黑条
+                let hostSize = DYLiveLayoutAVideo.aspect(of: model.playbackVideoSize) > 0
+                    ? DYVideoFit.contentSize(container: videoFrame.size,
+                                             videoAspect: Double(DYLiveLayoutAVideo.aspect(of: model.playbackVideoSize)),
+                                             fillWidth: fillWidth)
+                    : videoFrame.size
+                DYLiveVideoHost(controller: model.vlc, view: model.videoView, fillWidth: fillWidth,
+                                letterbox: shown.layout == .existing ? (letterboxBlur ? .clear : .black) : .black)
+                    .frame(width: hostSize.width, height: hostSize.height)
+                    .position(x: videoFrame.midX + DYDuoMetrics.closedPortraitVideoOffset(
+                                  viewport: videoFrame.size,
+                                  videoAspect: model.playbackVideoSize.height > 1
+                                      ? model.playbackVideoSize.width / model.playbackVideoSize.height : 0,
+                                  fills: fillWidth, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosedRoot),
+                              y: videoFrame.midY)
                     .allowsHitTesting(false)
+                    .opacity(currentRoom?.isAudioOnly == true ? 0 : 1)
                 if model.rooms.isEmpty { emptyState }
                 else {
+                    let previewFillChrome = previewChrome(in: geo, pane: shown.interaction)
                     pages(video: shown.video, interaction: shown.interaction,
                           ambientAxis: DYLiveAmbientTreatment.axis(for: shown.layout),
+                          paneWidth: geo.size.width,
+                          previewFillTop: previewFillChrome.top,
+                          previewFillTrailing: previewFillChrome.trailing,
                           splitRole: menuSplitRole(placement.role),
                           splitAction: {
                               if canManualSplit { withAnimation(.easeInOut(duration: 0.2)) { manualSplit.toggle() } }
@@ -1134,6 +1844,10 @@ struct DYLiveFeed: View {
                 }
             }
         }
+        // 进直播间：隐藏时间 / 信号（官方同款，横屏时它们会盖住右上角的在线人数）；预览时照常显示。
+        // 直播页嵌在分页容器里，statusBarHidden 挂这里传不到窗口，改由根视图按 DDStatusBarPolicy 藏
+        .onChange(of: active && model.entered, initial: true) { _, hide in DDStatusBarPolicy.shared.liveRoom = hide }
+        .onDisappear { DDStatusBarPolicy.shared.liveRoom = false }
         .onLiveHingeChange { status in
             hingeStatus = status
             if status == .closed || status == .partiallyOpen { manualSplit = false }
@@ -1158,7 +1872,8 @@ struct DYLiveFeed: View {
             }
         }
         .task {
-            if model.rooms.isEmpty || Date().timeIntervalSince(model.fetchedAt) > 60 {
+            // 列表旧了就刷新——但人还在直播间里（比如去官网送礼物回来）时不能刷，不然会被甩回第一间
+            if model.rooms.isEmpty || (Date().timeIntervalSince(model.fetchedAt) > 60 && !model.entered) {
                 await model.load(bridge, reset: true)
             }
             scrollID = model.currentID
@@ -1166,10 +1881,12 @@ struct DYLiveFeed: View {
             model.warmNeighbors()
             // 并发拉取关注主播，不占用首播带宽也不阻塞起播
             Task { await model.loadFollowLive(bridge) }
+            // 弹幕里的 [表情] 要换成官方表情图（跟评论区同一套，已加载过不会重复拉）
+            Task { await DYEmojiStore.shared.load(bridge: bridge) }
         }
         .onChange(of: model.currentID) { _, id in
             if let id, scrollID != id { scrollID = id }
-            draft = ""; sendError = nil; inputFocused = false
+            draft = ""; sendError = nil; inputFocused = false; queuedSend = nil
             presentCurrentRoom()
             model.warmNeighbors()
             if !model.isFollowedVisit, !model.isFollowedCatalog, let id, let i = model.rooms.firstIndex(where: { $0.id == id }), i >= model.rooms.count - 3 {
@@ -1183,12 +1900,31 @@ struct DYLiveFeed: View {
                 return
             }
             if chat.loadedRoom == id { return }
-            // 预览预热：停留 1.5 秒才加载，快速上下翻台不会每间都开一次评论网页。
+            // 预览预热：官网页面渲染输入框要十几秒，停留 0.7 秒没翻走就先开起来，
+            // 但快速上下翻台不会每间都开一次评论网页。
             if !model.entered {
-                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
                 guard !Task.isCancelled, id == chatTarget else { return }
             }
             chat.open(id)
+        }
+        .onChange(of: chat.composer) { _, state in
+            switch state {
+            case .ready:
+                // 排队的那句话：连通后自动发出，用户不用重新打字
+                guard let queued = queuedSend else { return }
+                queuedSend = nil
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = queued }
+                sendComment()
+            case .loginRequired:
+                if queuedSend != nil { queuedSend = nil; sendError = "直播发言需要先登录" }
+            case .loading, .unavailable:
+                break
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            // 从网页版登录回来：隐藏页还停在登录墙，重载一次才会渲染输入框
+            if chat.composer == .loginRequired { chat.refresh() }
         }
         .onChange(of: model.entered) { _, entered in
             if entered { dismissPreviewOverlays() }
@@ -1207,6 +1943,7 @@ struct DYLiveFeed: View {
         .onChange(of: moduleRequest) { _, request in
             guard let request, request.token != appliedModuleToken else { return }
             appliedModuleToken = request.token
+            DYLiveModel.log("DDLIVEMODULE apply \(request.action) token=\(request.token)")
             switch request.action {
             case .followedLive:
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -1232,8 +1969,10 @@ struct DYLiveFeed: View {
             model.invalidateFollowLive()
             Task { await model.loadFollowLive(bridge) }
         }
-        .onDisappear { dismissPreviewOverlays(); scrollEndTask?.cancel(); cancelFollowPick(); model.deactivate(); chat.close() }
-        .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in tick += 1 }
+        .onDisappear { dismissPreviewOverlays(); scrollEndTask?.cancel(); cancelFollowPick(); model.deactivate(); chat.close()
+            // 离开直播频道必须把方向还给系统：横屏是直播间自己的状态，别带回推荐页
+            DYLiveOrientation.shared.followSystem()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { applyKeyboard($0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardOverlap = 0
@@ -1257,6 +1996,16 @@ struct DYLiveFeed: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: $liveAuthor, onDismiss: { DDPlayback.shared.releaseCover() }) { author in
+            NavigationStack {
+                DYAuthorScreen(bridge: bridge, author: author, onWeb: { url in
+                    liveAuthor = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onWeb(url) }
+                })
+            }
+            // 主页里可能点开作品播放：先把直播停住，关掉主页再接上
+            .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
+        }
         .sheet(isPresented: $showFollowLive) {
             DYFollowLiveSheet(bridge: bridge) { room in
                 showFollowLive = false
@@ -1272,16 +2021,18 @@ struct DYLiveFeed: View {
     /// 按钮顶边取导航下沿加 8pt，若顶部安全区更靠下则改到安全区下沿。左右各自让开安全区。
     private func resolvedLayout(in geo: GeometryProxy) -> (shown: DYLiveAdaptiveDecision, stable: DYLiveAdaptiveMemory) {
         let bounds = CGRect(origin: .zero, size: geo.size)
-        let divisions = liveDivisions(in: geo)
+        let allowsFold = DYDuoMetrics.canUseFoldLayout
+        let divisions = allowsFold ? liveDivisions(in: geo) : []
+        let status: DYLiveHingeStatus = allowsFold ? hingeStatus : .unsupported
         let proposed = DYLiveAdaptiveLayoutEngine.decide(
             bounds: bounds,
-            status: hingeStatus,
+            status: status,
             divisions: divisions,
             videoSize: DYLiveAdaptiveLayoutEngine.presentationSize(ready: model.ready, videoSize: model.playbackVideoSize))
         let stable = DYLiveAdaptiveLayoutEngine.stabilize(
             previous: layoutMemory,
             proposed: proposed,
-            status: hingeStatus,
+            status: status,
             bounds: bounds,
             divisions: divisions)
         let manual = DYLiveLayoutToggle.manualApplies(
@@ -1359,7 +2110,7 @@ struct DYLiveFeed: View {
             Text(restoring ? "分屏" : "整屏")
                 .font(.subheadline.weight(.semibold))
                 .frame(width: placement.frame.width, height: placement.frame.height)
-                .ddGlassCapsule()
+                .ddMediaGlassCapsule()
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(restoring ? "live.layout.adaptive" : "live.layout.immersive")
@@ -1408,21 +2159,21 @@ struct DYLiveFeed: View {
     }
 
     /// 顶部第一行：发现更多、关注直播选择器。位置由导航下沿和安全区决定。
+    /// 关注在播 = 叠起来的红圈头像，不写字。
     private var discoverBar: some View {
-        HStack(spacing: hSize == .compact ? 8 : 10) {
+        HStack(spacing: 8) {
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) { showDiscover.toggle() }
             } label: {
-                Label(showDiscover ? "收起" : "发现更多",
-                      systemImage: showDiscover ? "chevron.up" : "chevron.down")
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: DYLivePreviewChrome.minTapHeight)
-                    .ddGlassCapsule()
+                Image(systemName: showDiscover ? "xmark" : "square.grid.2x2")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .ddMediaGlassCircle()
+                    .frame(width: DYLivePreviewChrome.minTapHeight, height: DYLivePreviewChrome.minTapHeight)
+                    .contentShape(Rectangle())
             }
-            .foregroundStyle(foreground).buttonStyle(.plain)
+            .foregroundStyle(.primary).buttonStyle(.plain)
+            .accessibilityLabel(showDiscover ? "收起" : "发现更多")
             .accessibilityIdentifier("live.discover")
             if !model.followLive.isEmpty { followLiveButton }
             Spacer(minLength: 0)
@@ -1558,21 +2309,35 @@ struct DYLiveFeed: View {
     }
 
 
-    /// 替换原「我的关注」入口：有关注主播在播才出现，点开是一排头像，点头像直接进直播间。
+    /// 替换原「我的关注」入口：有关注主播在播才出现。不再写「N 位正在直播」，只叠 3 个红圈头像 + 「+N」角标，
+    /// 点开是一排头像，点头像直接进直播间。
     private var followLiveButton: some View {
         let count = model.followLive.count
+        let shown = Array(model.followLive.prefix(3))
         return Button { followStripExpanded.toggle() } label: {
-            Label("\(count) 位正在直播", systemImage: followStripExpanded ? "chevron.up" : "chevron.down")
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, hSize == .compact ? 10 : 14)
-                .frame(minHeight: DYLivePreviewChrome.minTapHeight)
-                .ddGlassCapsule()
+            HStack(spacing: 4) {
+                HStack(spacing: -10) {
+                    ForEach(shown) { r in
+                        CachedAsyncImage(url: r.avatar.flatMap(URL.init(string:))) { $0.resizable().scaledToFill() }
+                            placeholder: { theme.media.chromeFill.color(for: scheme) }
+                            .frame(width: 26, height: 26).clipShape(Circle())
+                            .overlay(Circle().stroke(theme.status.danger.color(for: scheme), lineWidth: 1.5))
+                    }
+                }
+                if count > shown.count {
+                    Text("+\(count - shown.count)").font(.caption2.weight(.semibold)).monospacedDigit()
+                }
+                Image(systemName: followStripExpanded ? "chevron.up" : "chevron.down").font(.caption2.weight(.semibold))
+            }
+            .padding(.leading, 5).padding(.trailing, 8)
+            .frame(height: 36)
+            .ddMediaGlassCapsule()
+            .frame(minHeight: DYLivePreviewChrome.minTapHeight)
+            .contentShape(Rectangle())
         }
-        .foregroundStyle(foreground).buttonStyle(.plain)
+        .foregroundStyle(.primary).buttonStyle(.plain)
         .accessibilityIdentifier("live.follow")
-        .accessibilityLabel("\(count) 位关注的主播正在直播")
+        .accessibilityLabel("\(count) 位正在直播（关注的主播）")
     }
 
     private func followStrip(scrollTail: CGFloat) -> some View {
@@ -1672,18 +2437,27 @@ struct DYLiveFeed: View {
     }
 
     private func pages(video: CGRect, interaction: CGRect, ambientAxis: DYLiveAmbientAxis?,
-                       splitRole: DYLiveLayoutToggleRole, splitAction: @escaping () -> Void) -> some View {
+                       paneWidth: CGFloat, previewFillTop: CGFloat, previewFillTrailing: CGFloat, splitRole: DYLiveLayoutToggleRole, splitAction: @escaping () -> Void) -> some View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 0) {
                 ForEach(model.rooms) { room in
                     DYLiveRoomPage(room: room, model: model, isCurrent: model.currentID == room.id,
                                    messages: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.messages : [],
+                                   ticker: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.ticker : nil,
+                                   stats: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.stats : DYLiveRoomStats(),
                                    keyboardOverlap: model.currentID == room.id ? keyboardOverlap : 0,
                                    input: AnyView(commentInput), onWeb: onWeb,
                                    videoPane: video, interactionPane: interaction,
+                                   screenTop: screenInsets.top,
                                    ambientAxis: model.currentID == room.id ? ambientAxis : nil,
                                    splitRole: splitRole, splitAction: splitAction,
-                                   isolationID: "\(bridge.followSession):\(room.id)")
+                                   isolationID: "\(bridge.followSession):\(room.id)",
+                                   bridge: bridge, onAuthor: { liveAuthor = $0 },
+                                   onLike: { await chat.like() },
+                                   showsPreviewFill: classicPreviewChrome,
+                                   previewFillTop: previewFillTop,
+                                   previewFillTrailing: previewFillTrailing,
+                                   avoidsRail: !classicPreviewChrome)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
                         .accessibilityHidden(model.currentID != room.id)
@@ -1700,6 +2474,11 @@ struct DYLiveFeed: View {
         .background(DYLivePagingKeyboardLock(locked: keyboardLocksPaging))
         .simultaneousGesture(DragGesture(minimumDistance: 12)
             .onChanged { value in
+                let horizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
+                if horizontal, !model.entered, !model.clean, onChannelDrag != nil {
+                    onChannelDrag?(value.translation.width, paneWidth)
+                    return
+                }
                 guard abs(value.translation.height) > abs(value.translation.width) else { return }
                 if !userScrolling {
                     gestureStartID = model.currentID
@@ -1710,17 +2489,22 @@ struct DYLiveFeed: View {
                 scrollEndTask?.cancel(); userScrolling = true
             }
             .onEnded { value in
-                // 左缘右滑返回：与「我的 / 信息」页 DYEdgeSwipeBack 同一套判定（左缘 30pt 起、右滑 >70pt）。
-                // 刻意复用分页这一个手势，不再叠第二层 simultaneousGesture，避免影响上滑换台。
-                if (model.entered || model.clean),
-                   value.startLocation.x < 30, value.translation.width > 70,
-                   abs(value.translation.height) < abs(value.translation.width) {
-                    if model.clean { model.clean = false } else { model.leaveRoom() }
-                    scrollEndTask?.cancel(); userScrolling = false; gestureStartID = nil
+                let horizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
+                if horizontal, !model.entered, !model.clean, onChannelDragEnd != nil {
+                    onChannelDragEnd?(value.translation.width, value.predictedEndTranslation.width, paneWidth, false)
                     return
                 }
-                if abs(value.translation.width) > 80 && abs(value.translation.width) > abs(value.translation.height) && model.entered {
-                    withAnimation(.easeInOut(duration: 0.2)) { model.clean = value.translation.width > 0 }
+                // 进房后横滑（官方同款）：右滑一次把界面上的信息全划走（清屏），清屏后再右滑一次退出直播间；左滑恢复。
+                // 刻意复用分页这一个手势，不再叠第二层 simultaneousGesture，避免影响上滑换台。
+                if model.entered, DYLiveRoomSwipe.isHorizontal(width: value.translation.width, height: value.translation.height) {
+                    switch DYLiveRoomSwipe.action(width: value.translation.width, clean: model.clean) {
+                    case .clean: withAnimation(.easeInOut(duration: 0.2)) { model.clean = true }
+                    case .leave: model.leaveRoom()
+                    case .restore: withAnimation(.easeInOut(duration: 0.2)) { model.clean = false }
+                    case .none: break
+                    }
+                    scrollEndTask?.cancel(); userScrolling = false; gestureStartID = nil
+                    return
                 }
                 scrollEndTask = Task {
                     try? await Task.sleep(for: .milliseconds(600))
@@ -1773,34 +2557,118 @@ struct DYLiveFeed: View {
     private var commentInput: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let sendError { Text(sendError).font(.caption).foregroundStyle(theme.status.warning.color(for: scheme)) }
+            if emojiOpen { DYLiveEmojiPanel { draft += $0 } }
             HStack(spacing: 8) {
-                TextField(chat.composerReady ? "说点什么…" : "评论区连接中…", text: $draft)
-                    .font(.subheadline).foregroundStyle(foreground).focused($inputFocused)
-                    .submitLabel(.send).onSubmit(sendComment)
-                    .padding(.horizontal, 14).frame(height: 40).ddGlassCapsule()
-                    .accessibilityIdentifier("live.chat.input")
+                // 官方同款：表情按钮在输入框里面右侧
+                HStack(spacing: 4) {
+                    TextField(composerHint, text: $draft)
+                        .font(.subheadline).foregroundStyle(.primary).focused($inputFocused)
+                        .submitLabel(.send).onSubmit(sendComment)
+                        .accessibilityIdentifier("live.chat.input")
+                        .onChange(of: inputFocused) { _, focused in if focused { emojiOpen = false } }
+                        .onChange(of: draft) { _, text in if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { queuedSend = nil } }
+                    Button {
+                        inputFocused = false
+                        withAnimation(.easeOut(duration: 0.2)) { emojiOpen.toggle() }
+                    } label: {
+                        Image(systemName: emojiOpen ? "keyboard" : "face.smiling").font(.system(size: 20, weight: .regular))
+                            .frame(width: 36, height: 40).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(emojiOpen ? "收起表情" : "表情")
+                    .accessibilityIdentifier("live.chat.emoji")
+                }
+                .padding(.leading, 14).padding(.trailing, 4).frame(height: 44).ddMediaGlassCapsule()
                 if !draft.isEmpty {
                     Button(action: sendComment) {
-                        if sending { ProgressView() } else { Text(chat.composerReady ? "发送" : "连接中").font(.subheadline.weight(.semibold)) }
-                    }.disabled(sending || !chat.composerReady).accessibilityIdentifier("live.chat.send")
+                        if sending { ProgressView() } else { Text(sendLabel).font(.subheadline.weight(.semibold)) }
+                    }.disabled(sending || isSendBlocked).accessibilityIdentifier("live.chat.send")
                 }
             }
         }
     }
 
+    /// 输入框提示：登录墙 / 禁言 / 加载中要分开说，不能一律显示「连接中」
+    private var composerHint: String {
+        if chat.canSendNatively { return "说点什么…" }
+        switch chat.composer {
+        case .ready: return "说点什么…"
+        case .loading: return "评论区连接中…（可以先把话打完）"
+        case .loginRequired: return "登录后才能发言"
+        case .unavailable: return "当前直播间不能发言"
+        }
+    }
+
+    /// 登录墙和发言限制时按钮置灰；只是还在加载时允许点，点了排队自动发
+    private var isSendBlocked: Bool {
+        if chat.canSendNatively { return false }
+        switch chat.composer {
+        case .loginRequired, .unavailable: return true
+        case .loading, .ready: return false
+        }
+    }
+
+    private var sendLabel: String { queuedSend != nil ? "待发送" : "发送" }
+
     private func sendComment() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
-        guard chatRoom != nil, chat.composerReady else { sendError = "评论区连接中，稍后再试"; return }
+        guard chatRoom != nil else { sendError = "评论区连接中，稍后再试"; return }
+        if !chat.canSendNatively {
+            switch chat.composer {
+            case .loginRequired:
+                sendError = "直播发言需要先登录"
+                onWeb(DouyinWeb.home)
+                return
+            case .unavailable(let note):
+                sendError = note
+                return
+            case .loading:
+                queuedSend = text
+                sendError = nil
+                return
+            case .ready:
+                break
+            }
+        }
+        queuedSend = nil
         sending = true
         let target = chatRoom, submittedDraft = draft
         Task {
             let error = await chat.send(text)
             guard chatRoom == target else { sending = false; return }
             if let error { sendError = error }
-            else if draft == submittedDraft { draft = ""; sendError = nil; inputFocused = false }
+            else if draft == submittedDraft { draft = ""; sendError = nil; inputFocused = false; emojiOpen = false }
             sending = false
         }
+    }
+}
+
+/// 直播间「小表情」面板：官方表情（跟评论区同一套），点一下把 [名称] 插进输入框，发出去跟官网一样是表情代码
+private struct DYLiveEmojiPanel: View {
+    @ObservedObject private var store = DYEmojiStore.shared
+    let insert: (String) -> Void
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 8)
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(store.names, id: \.self) { name in
+                    Button { insert(name) } label: {
+                        if let img = store.images[name] {
+                            Image(uiImage: img).resizable().scaledToFit().frame(width: 28, height: 28)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(name)
+                }
+            }
+            .padding(10)
+        }
+        .frame(height: 168)
+        .overlay { if store.names.isEmpty { ProgressView() } }
+        .background(RoundedRectangle(cornerRadius: 16).fill(.black.opacity(0.55)))
+        .accessibilityIdentifier("live.chat.emojiPanel")
     }
 }
 
@@ -1809,43 +2677,148 @@ private struct DYLiveRoomPage: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.horizontalSizeClass) private var hSize
     @AppStorage(DYLiveBackgroundSound.storageKey) private var backgroundSound = false
+    /// 横屏飞过式弹幕开关（直播间「更多」里可关）
+    @AppStorage("douduo_live_fly_danmaku_v1") private var flyDanmakuOn = true
+    /// 横屏弹幕大字开关：打开后字号从 16 提到 22（直播间「更多」里切）
+    @AppStorage("douduo_live_danmaku_bigfont_v1") private var bigDanmakuFont = false
+    /// 飘屏弹幕：评论不再堆在左下角，而是像视频弹幕一样从顶部区域飘过，前面带昵称（直播间「更多」里切）
+    @AppStorage(DYLiveFloatDanmaku.key) private var floatDanmaku = false
+    @AppStorage(DYDanmakuStyle.fontSizeKey) private var videoDanmakuFont = DYDanmakuStyle.defaultFontSize
+    @Environment(\.dyHingeClosed) private var hingeClosed
     let room: DYLiveRoom
     @ObservedObject var model: DYLiveModel
     let isCurrent: Bool
-    let messages: [DYLiveMsg]
+    let messages: [DYLiveIMEvent]
+    var ticker: DYLiveIMEvent? = nil
+    /// 头部：本场点赞、在线人数、前三名观众（来自弹幕数据）
+    var stats = DYLiveRoomStats()
     let keyboardOverlap: CGFloat
     let input: AnyView
     let onWeb: (URL) -> Void
     var videoPane: CGRect
     var interactionPane: CGRect
+    /// 外层传入的顶部安全区。直播页 ignoresSafeArea(.top)，GeometryReader 量不到灵动岛高度时用它兜底。
+    var screenTop: CGFloat = 0
     var ambientAxis: DYLiveAmbientAxis?
     /// 「更多」里的分屏/整屏入口。只有折叠屏处在可分屏姿态时才可点。
     var splitRole: DYLiveLayoutToggleRole = .hidden
     var splitAction: () -> Void = {}
     var isolationID: String
+    /// 关注主播 / 读关注状态用
+    @ObservedObject var bridge: DouyinBridge
+    /// 点主播头像/昵称：打开原生主播主页
+    var onAuthor: (DYAweme.Author) -> Void = { _ in }
+    /// 双击屏幕点赞：返回给用户看的提示（nil = 点上了或静默忽略）
+    var onLike: () async -> String? = { nil }
+    var showsPreviewFill = true
+    /// 预览态铺满钮的位置：和「发现更多」同一行（在顶栏下沿之下），右边距跟外层预览头一致，不压住顶栏的「信息 / 我的」
+    var previewFillTop: CGFloat = 12
+    var previewFillTrailing: CGFloat = 18
+    /// 简洁 / 极简模式的预览态右缘由功能栏占着：横屏钮要往画面里让一格，不压在模块圆钮上
+    var avoidsRail = false
+    /// 横屏观看的状态镜像：系统的旋转回调不会通知 SwiftUI，靠这个单例的 @Published 驱动按钮
+    @StateObject private var orientation = DYLiveOrientation.shared
+    /// 横屏挂机：若干秒无操作就把主播栏、输入框、礼物/转发/更多、横屏钮全部隐去，
+    /// 只留观看人数和弹幕；点一下画面立刻恢复。竖屏完全不受影响。
+    @State private var chromeHidden = false
+    /// 每次交互自增，用来重启空闲计时（旧 Task 由 .task(id:) 自动取消）。
+    @State private var chromeIdleToken = 0
+    /// 双击点赞时屏幕上冒的爱心（每次点击一个，带触点位置）
+    @State private var likeHearts: [DYLiveLikeHeart] = []
+    @State private var likeToast: String?
+    @State private var followBusy = false
+    @State private var followMsg: String?
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
+    private var ownerFollowed: Bool {
+        guard let author = room.ownerAuthor else { return false }
+        return author.secUid.flatMap { bridge.authorFollowStates[$0] }
+            ?? author.uid.flatMap { bridge.authorFollowStates[$0] }
+            ?? ((author.follow ?? 0) > 0)
+    }
+
+    /// 双击一次：本地先冒爱心（不等网络），再发点赞；平台给了需要看的提示（如未登录）才弹一下。
+    private func likeTapped(at point: CGPoint, in size: CGSize) {
+        let heart = DYLiveLikeHeart(id: UUID(), x: point.x, y: point.y,
+                                    tilt: Double.random(in: -18...18))
+        withAnimation(.easeOut(duration: 0.15)) { likeHearts.append(heart) }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            likeHearts.removeAll { $0.id == heart.id }
+        }
+        Task {
+            if let tip = await onLike() {
+                likeToast = tip
+                try? await Task.sleep(for: .seconds(1.6))
+                if likeToast == tip { likeToast = nil }
+            }
+        }
+    }
+
+    /// 有触摸就把控件叫回来，并重新计时；隐藏期间任何点击都走这里。
+    private func wakeChrome() {
+        if chromeHidden {
+            withAnimation(.easeInOut(duration: 0.18)) { chromeHidden = false }
+        }
+        chromeIdleToken &+= 1
+    }
 
     var body: some View {
         GeometryReader { geo in
             let video = livePane(videoPane, fallback: geo.size)
             let interaction = livePane(interactionPane, fallback: geo.size)
-            let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact)
-            ZStack {
+            let isLandscape = orientation.landscape || geo.size.width > geo.size.height
+            let chromeDimmed = chromeHidden && isLandscape && model.entered && !model.clean
+            let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
+                                                             statusHidden: model.entered,
+                                                             safeTop: max(geo.safeAreaInsets.top, screenTop, DYDuoMetrics.windowSafeTop))
+            ZStack(alignment: .topLeading) {
                 ZStack {
                 if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil) == .coverPrevious {
                     ZStack {
+                        // 视频画面区出画前保持纯黑，不随亮色外观变白
                         Color.black
-                        if let cover = room.cover, let url = URL(string: cover) {
-                            CachedAsyncImage(url: url) { $0.resizable().aspectRatio(contentMode: room.portrait ? .fill : .fit) }
-                                placeholder: { Color.black }
-                                .frame(width: geo.size.width, height: geo.size.height).clipped()
+                        // 省电预加载截到的真实画面优先（划的过程中、现连出画前都垫着它），没有才用封面
+                        let frame = model.previewFrame(for: room.id)
+                        let fills = model.fillScreen && room.portrait == (geo.size.height >= geo.size.width)
+                        let aspect = frame.map { $0.size.width / max($0.size.height, 1) } ?? (room.portrait ? 9.0 / 16 : 16.0 / 9)
+                        let box = fills ? geo.size
+                            : DYVideoFit.contentSize(container: geo.size, videoAspect: aspect, fillWidth: false)
+                        Group {
+                            if let frame {
+                                Image(uiImage: frame).resizable().aspectRatio(contentMode: .fill)
+                            } else if let cover = room.cover, let url = URL(string: cover) {
+                                CachedAsyncImage(url: url) { $0.resizable().aspectRatio(contentMode: .fill) }
+                                    placeholder: { Color.black }
+                            }
                         }
+                        .frame(width: box.width, height: box.height).clipped()
+                        .position(x: geo.size.width / 2 + DYDuoMetrics.closedPortraitVideoOffset(
+                                      viewport: geo.size, videoAspect: aspect, fills: fills,
+                                      isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed),
+                                  y: geo.size.height / 2)
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     .allowsHitTesting(false)
                 }
+                if isCurrent, room.isAudioOnly {
+                    DYLiveAudioOnlyCover(room: room).placed(in: video)
+                }
                 if isCurrent && !model.entered {
                     Color.clear.contentShape(Rectangle()).onTapGesture { model.enterRoom() }
+                }
+                // 进房后双击画面点赞（官网同款：鼠标双击屏幕）。放在控件层下面，按钮 / 输入框照常接点击；
+                // 只认「点」，不吃拖动，上下滑换台、横滑清屏照旧。清屏状态下也允许点赞（官方清屏后双击也出爱心）。
+                if isCurrent && model.entered {
+                    GeometryReader { g in
+                        Color.clear.contentShape(Rectangle())
+                            .onTapGesture(count: 2, coordinateSpace: .local) { point in
+                                wakeChrome()
+                                likeTapped(at: point, in: g.size)
+                            }
+                            // 单击只负责把隐藏的控件叫回来，不拦截双击点赞。
+                            .simultaneousGesture(TapGesture(count: 1).onEnded { _ in wakeChrome() })
+                    }
+                    .accessibilityIdentifier("live.room.doubleTapLike")
                 }
                 if isCurrent, !model.ready || model.playbackError != nil {
                     VStack(spacing: 10) {
@@ -1854,35 +2827,99 @@ private struct DYLiveRoomPage: View {
                             Button("重试", action: model.retry).buttonStyle(.bordered)
                         } else {
                             ProgressView().tint(foreground)
-                            Text("连接直播…").font(.caption)
+                            // 已经垫着这一间的真实画面时不再写「连接直播…」，看起来就是马上要动的画面
+                            if model.previewFrame(for: room.id) == nil { Text("连接直播…").font(.caption) }
                         }
                     }.foregroundStyle(foreground).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 }
                 .placed(in: video)
+                // 横屏弹幕贴着播放画面走：只在画面上三分之一区域，从画面右边缘飞到左边缘。
+                // 独立于左下角评论列；礼物 / 进场 / 点赞事件在弹幕层内部就被剔除。
+                if isCurrent && model.entered && isLandscape && flyDanmakuOn {
+                    DYLiveDanmakuView(events: messages, fontSize: bigDanmakuFont ? 22 : 16, showsName: floatDanmaku)
+                        .frame(width: video.width, height: video.height / 3)
+                        .position(x: video.midX, y: video.minY + video.height / 6)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("live.room.danmaku")
+                }
+                // 竖屏飘屏：跟视频弹幕同一块区域（顶栏下方到屏幕上三分之一），同字号设置
+                if isCurrent && model.entered && !isLandscape && floatDanmaku {
+                    let region = DYLiveFloatDanmaku.region(size: geo.size, topInset: topInset)
+                    DYLiveDanmakuView(events: messages, fontSize: bigDanmakuFont ? 22 : CGFloat(videoDanmakuFont), showsName: true)
+                        .frame(width: geo.size.width, height: region.height)
+                        .position(x: geo.size.width / 2, y: region.midY)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("live.room.floatDanmaku")
+                }
+                if isCurrent, let axis = ambientAxis {
+                    let surface = DYLiveAdaptiveLayoutEngine.interactionSurface(
+                        video: video, interaction: interaction, book: axis == .horizontal)
+                    DouyinLiveAmbientBackground(
+                        coverURL: room.cover.flatMap(URL.init(string:)), axis: axis, isolationID: isolationID)
+                        .frame(width: surface.width, height: surface.height)
+                        .padding(.leading, surface.minX)
+                        .padding(.top, surface.minY)
+                }
                 Group {
                 if !isCurrent {
                     Color.clear.allowsHitTesting(false)
                 } else if model.clean {
-                    // 与进房态同一套「返回」胶囊，放左上避开右上系统状态栏 / 前摄挖孔
-                    VStack { HStack { backCapsule(action: { model.clean = false }, id: "live.room.restore"); Spacer() }; Spacer() }
-                        .contentShape(Rectangle())
-                        .onTapGesture { model.clean = false }
-                        .padding(.leading, 18).padding(.trailing, hSize == .compact ? 82 : 18).padding(.top, topInset)
+                    // 清屏：界面上什么都不留（官方同款），点任意处或左滑恢复，再右滑退出
+                    Button { withAnimation(.easeInOut(duration: 0.2)) { model.clean = false } } label: {
+                        Color.clear.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("恢复直播间界面")
+                    .accessibilityIdentifier("live.room.restore")
                 } else if model.entered {
                     let closeOnBottom = DYLiveChromePlacement.closeOnBottomTrailing(
                         regularWidth: hSize == .regular,
                         foldActive: DYDuoMetrics.foldIsActive(geo))
                     VStack {
+                        // 顶部一排贴到右边缘：缩放 / 退出按钮在最右；右侧预留的那一列只让给底部一排
                         header(showsClose: !closeOnBottom)
                         Spacer(minLength: 12)
                         HStack(alignment: .bottom, spacing: 12) {
                             VStack(alignment: .leading, spacing: 12) {
-                                if !messages.isEmpty { DYLiveChatOverlay(messages: messages) }
-                                HStack(spacing: 12) {
+                                // 横屏交给贴着播放画面的弹幕层（上三分之一），左下角评论列只在竖屏出现
+                                // 飘屏时评论去顶部飘，左下只留进场 / 礼物那一行提示
+                                if !isLandscape, floatDanmaku ? ticker != nil : (!messages.isEmpty || ticker != nil) {
+                                    DYLiveChatOverlay(messages: floatDanmaku ? [] : messages, ticker: ticker, rows: floatDanmaku ? 1 : 8)
+                                }
+                                // 底部一排（官方同款）：输入框（表情在框里）· 礼物 · 转发 · 更多。底对齐：表情面板展开时别的按钮不跟着飘上去
+                                HStack(alignment: .bottom, spacing: 10) {
                                     input
+                                    // 送礼物要花抖币：打开这一间的官网页面，用抖音自己的送礼和支付确认流程，App 不代发
+                                    Button { onWeb(room.webURL) } label: {
+                                        Image(systemName: "gift.fill").font(.system(size: 19, weight: .semibold))
+                                            .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.55))
+                                            .frame(width: 44, height: 44).ddMediaGlassCircle()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("送礼物（打开官网直播间）")
+                                    .accessibilityIdentifier("live.room.gift")
+                                    ShareLink(item: room.webURL, subject: Text(room.owner),
+                                              message: Text(room.title.isEmpty ? "\(room.owner) 正在直播" : "\(room.owner) 正在直播：\(room.title)")) {
+                                        Image(systemName: "arrowshape.turn.up.right.fill").font(.system(size: 18, weight: .semibold))
+                                            .frame(width: 44, height: 44).ddMediaGlassCircle()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("转发直播间")
+                                    .accessibilityIdentifier("live.room.share")
                                     Menu {
                                     Button("清屏", systemImage: "rectangle") { model.clean = true }
+                                    Button((orientation.landscape || geo.size.width > geo.size.height) ? "退出横屏" : "横屏观看",
+                                           systemImage: (orientation.landscape || geo.size.width > geo.size.height) ? "rectangle.portrait" : "rectangle.landscape.rotate") {
+                                        orientation.switchFrom(orientation.landscape || geo.size.width > geo.size.height)
+                                    }
+                                    .accessibilityIdentifier("live.room.landscape.menu")
+                                    Toggle("横屏弹幕", systemImage: "text.bubble", isOn: $flyDanmakuOn)
+                                        .accessibilityIdentifier("live.room.flyDanmaku")
+                                    Toggle("飘屏弹幕", systemImage: "captions.bubble", isOn: $floatDanmaku)
+                                        .accessibilityIdentifier("live.room.floatDanmaku")
+                                    Toggle("弹幕大字", systemImage: "textformat.size", isOn: $bigDanmakuFont)
+                                        .accessibilityIdentifier("live.room.bigDanmakuFont")
                                     Toggle("静音", systemImage: "speaker.slash", isOn: $model.muted)
                                     Toggle("后台播放", systemImage: "speaker.wave.2", isOn: $backgroundSound)
                                         .accessibilityIdentifier("live.room.backgroundSound")
@@ -1901,67 +2938,163 @@ private struct DYLiveRoomPage: View {
                                         .accessibilityIdentifier("live.room.split")
                                     Button("重新连接", systemImage: "arrow.clockwise", action: model.retry)
                                     Button("官网互动（礼物）", systemImage: "safari") { onWeb(room.webURL) }
-                                    } label: { Image(systemName: "ellipsis").font(.title2).frame(width: 44, height: 44).ddGlassCircle() }
+                                    } label: { Image(systemName: "ellipsis").font(.title2).frame(width: 44, height: 44).ddMediaGlassCircle() }
                                     .accessibilityIdentifier("live.room.more")
                                 }
                             }
                             .frame(maxWidth: 420, alignment: .leading)
                             if closeOnBottom {
                                 Spacer(minLength: 12)
-                                backCapsule(action: model.leaveRoom, id: "live.room.close", minHeight: 44)
-                                    .modifier(DYRailReservedNudge())
+                                HStack(spacing: 4) {
+                                    fillButton
+                                    closeX(action: model.leaveRoom, id: "live.room.close")
+                                }
+                                .modifier(DYRailReservedNudge())
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.trailing, hSize == .compact ? 64 : 0)
                     }
-                    .padding(.leading, 18)
-                    .padding(.trailing, hSize == .compact ? 82 : 18)
+                    .padding(.leading, 18 + (geo.size.width > geo.size.height ? geo.safeAreaInsets.leading : 0))
+                    .padding(.trailing, 18 + (geo.size.width > geo.size.height ? geo.safeAreaInsets.trailing : 0))
                     .padding(.top, topInset)
                     .padding(.bottom, DYLiveKeyboardLayout.bottomPadding(
                         safeBottom: geo.safeAreaInsets.bottom,
                         keyboardOverlap: isCurrent ? keyboardOverlap : 0))
                 } else {
-                    VStack(alignment: .leading, spacing: 12) {
+                    // 与推荐流里的直播卡同一套：下方居中「点击进入直播间」
+                    // 左下「直播中」小标签 + @主播 + 标题；不挡画面中间。
+                    VStack(spacing: 14) {
                         Spacer()
-                        HStack(spacing: 10) {
-                            avatar
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(room.owner).font(.headline).lineLimit(1)
-                                Text("直播中 · \(room.viewers) 在看").font(.caption)
-                            }
-                        }
-                        Text(room.title).font(.subheadline).lineLimit(2)
                         Button(action: model.enterRoom) {
-                            Text("进入直播间").font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 22).frame(height: 44).ddGlassCapsule()
-                        }.buttonStyle(.plain).accessibilityIdentifier("live.room.enter")
-                        if model.rooms.count > 1 && !model.isFollowedVisit {
-                            Text("上滑切换直播间").font(.caption).foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
+                            HStack(spacing: 6) {
+                                Image(systemName: "chart.bar.fill")
+                                Text(room.viewers.isEmpty ? "点击进入直播间" : "点击进入直播间 · \(room.viewers)人在看")
+                            }
+                            .font(.subheadline)
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .background(Capsule().fill(.black.opacity(0.28)))
+                            .overlay(Capsule().stroke(foreground.opacity(0.25), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("live.room.enter")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("直播中")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 3).fill(theme.status.danger.color(for: scheme)))
+                            Text("@" + room.owner).font(.headline.weight(.bold)).lineLimit(1)
+                            Text(room.title.isEmpty ? "\(room.owner) 正在直播" : room.title)
+                                .font(.subheadline).opacity(0.9)
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .themeShadow(.mediaLabel)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.trailing, hSize == .compact ? 62 : 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12) + 28)
+                    .overlay(alignment: .topTrailing) {
+                        // 预览态这里只留铺满按钮；横屏按钮统一放到画面右侧居中，不再挤进右上角。
+                        // 横屏时刘海/灵动岛这一侧的安全区非零，补上才不会被切掉。
+                        if isCurrent, showsPreviewFill {
+                            fillButton
+                                .padding(.top, previewFillTop)
+                                .padding(.trailing, previewFillTrailing)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12) + 24)
                 }
                 }
-                .background {
-                    if isCurrent, let axis = ambientAxis {
-                        DouyinLiveAmbientBackground(
-                            coverURL: room.cover.flatMap(URL.init(string:)),
-                            axis: axis,
-                            isolationID: isolationID)
-                            .clipped()
-                            .allowsHitTesting(false)
+                .frame(width: interaction.width, height: interaction.height)
+                .padding(.leading, interaction.minX)
+                .padding(.top, interaction.minY)
+                // 横屏空闲时整层隐去（含输入框），不吃点击，让底下的画面接住「点一下恢复」。
+                .opacity(chromeDimmed ? 0 : 1)
+                .allowsHitTesting(!chromeDimmed)
+                .simultaneousGesture(TapGesture().onEnded { _ in wakeChrome() })
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .foregroundStyle(foreground)
+            .task(id: chromeIdleToken) {
+                guard isCurrent, model.entered, isLandscape, !model.clean, keyboardOverlap <= 0 else { return }
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard isCurrent, model.entered, isLandscape, !model.clean, keyboardOverlap <= 0 else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) { chromeHidden = true }
+                }
+            }
+            .onChange(of: isLandscape) { _, _ in wakeChrome() }
+            .onChange(of: model.entered) { _, _ in wakeChrome() }
+            .onChange(of: keyboardOverlap) { _, _ in wakeChrome() }
+            .overlay(alignment: .topLeading) {
+                // 横屏按钮跟画面走：右边缘内缩（横屏时再让开刘海侧安全区），垂直居中。
+                // 不再顶进主播栏那一排，也不跟底部输入框/关闭按钮抢宽度。
+                if isCurrent, !model.clean, !chromeDimmed {
+                    landscapeButton
+                        .position(x: video.maxX - Self.landscapeButtonInset(geo, besideRail: avoidsRail && !model.entered),
+                                  y: video.midY)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                // 横屏挂机只留观看人数：主播名、点赞、输入框、返回键都收起来，弹幕照飞。
+                if chromeDimmed {
+                    HStack(spacing: 6) {
+                        if stats.online != nil {
+                            viewerStrip(avatars: false)
+                        } else if !room.viewers.isEmpty {
+                            // 弱网还没收到在线人数消息时，退回列表页带来的「xx 在看」
+                            Text("\(room.viewers)人在看")
+                                .font(.footnote.weight(.semibold)).monospacedDigit()
+                                .padding(.horizontal, 10).frame(height: 30)
+                                .background(Capsule().fill(.black.opacity(0.28)))
+                        }
+                    }
+                    .padding(.leading, 18 + geo.safeAreaInsets.leading)
+                    .padding(.top, topInset + 4)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                    .accessibilityIdentifier("live.room.online.idle")
+                }
+            }
+            .overlay {
+                // 双击点赞的爱心：在触点冒出、上飘、淡出；不吃点击，不挡任何控件
+                ZStack {
+                    ForEach(likeHearts) { h in
+                        DYLiveLikeHeartView(heart: h, tint: theme.status.danger.color(for: scheme))
                     }
                 }
-                .placed(in: interaction)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                .allowsHitTesting(false)
             }
-            .foregroundStyle(foreground)
+            .overlay(alignment: .top) {
+                if let likeToast {
+                    Text(likeToast)
+                        .font(.footnote.weight(.medium)).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Capsule().fill(.black.opacity(0.6)))
+                        .padding(.top, topInsetForToast(geo))
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: likeToast)
         }
         #if DEBUG
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live.page.\(room.id)")
         #endif
+    }
+
+    private func topInsetForToast(_ geo: GeometryProxy) -> CGFloat { max(geo.safeAreaInsets.top, 20) + 56 }
+
+    /// 按钮中心到画面右边缘的距离。竖屏贴边 26pt；横屏刘海一侧安全区通常 44~59pt，
+    /// 再留 26pt 给按钮自身，整颗按钮刚好落在可用区域的边缘内，不会被系统手势区吞掉。
+    /// besideRail：右缘有功能栏（54pt 一列 + 外边距）时，按钮整颗落在这一列的左侧。
+    private static func landscapeButtonInset(_ geo: GeometryProxy, besideRail: Bool = false) -> CGFloat {
+        let edge = max(26, geo.safeAreaInsets.trailing + 26)
+        return besideRail ? max(edge, 94) : edge
     }
 
     private var avatar: some View {
@@ -1970,36 +3103,159 @@ private struct DYLiveRoomPage: View {
             .frame(width: 36, height: 36).clipShape(Circle())
     }
     private func header(showsClose: Bool) -> some View {
-        // 直播间唯一的返回键：与「我的 / 信息 / 网页版」页同款标题 + chevron.backward 符号。
-        // 外屏和半折叠仍放左上，右上留给系统状态栏/前摄挖孔。
-        // 完全展开的内屏改放右下，避免被内屏系统层盖住，并离开左下聊天和更多按钮。
-        // 主视图不再挂 NavigationStack / toolbar，Duo 系统侧栏不会再多渲染一颗返回。
-        HStack(spacing: 10) {
-            if showsClose {
-                backCapsule(action: model.leaveRoom, id: "live.room.close")
+        let hasViewers = stats.online != nil || stats.topViewers?.isEmpty == false
+        return ViewThatFits(in: .horizontal) {
+            headerRow(showsClose: showsClose, viewers: hasViewers ? .avatars : .none)
+            if hasViewers { headerRow(showsClose: showsClose, viewers: .countOnly) }
+            // 竖屏窄屏：主播名较长时一行放不下，在线人数 / 观众头像换到第二行，不再整个消失
+            VStack(alignment: .leading, spacing: 6) {
+                headerRow(showsClose: showsClose, viewers: .none)
+                if hasViewers { viewerStrip(avatars: true) }
             }
-            HStack(spacing: 8) {
-                avatar
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(room.owner).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text("\(room.viewers) 在看").font(.caption2)
-                }
-            }.padding(.trailing, 12).padding(.leading, 4).padding(.vertical, 4).ddGlassCapsule()
-            Spacer(minLength: 8)
         }
     }
-    /// 和 douyin.web.back / douyin.mine.back / douyin.messages.back 同一套返回键语义：
-    /// 「返回」标题 + chevron.backward 符号 + 胶囊底。直播间只保留这一颗，不再叠加系统侧栏返回。
-    private func backCapsule(action: @escaping () -> Void, id: String, minHeight: CGFloat = 40) -> some View {
-        Button(action: action) {
-            Label("返回", systemImage: "chevron.backward")
-                .font(.system(size: theme.typography.pointSize(.headline), weight: .semibold))
+
+    private enum HeaderViewers { case none, countOnly, avatars }
+
+    private func headerRow(showsClose: Bool, viewers: HeaderViewers) -> some View {
+        HStack(spacing: 10) {
+            ownerBlock
+            Spacer(minLength: 8)
+            switch viewers {
+            case .none: EmptyView()
+            case .countOnly: viewerStrip(avatars: false)
+            case .avatars: viewerStrip(avatars: true)
+            }
+            if showsClose {
+                HStack(spacing: 0) {
+                    fillButton
+                    closeX(action: model.leaveRoom, id: "live.room.close")
+                }
+            }
+        }
+    }
+
+    private var ownerBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Button {
+                    if let author = room.ownerAuthor { onAuthor(author) }
+                } label: {
+                    HStack(spacing: 8) {
+                        avatar
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(room.owner).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                            // 官方：进房后名字下面写「本场点赞」；还没收到时先用列表里的在看人数
+                            Text(stats.likeTotal.map { "\(DYLiveRoomStats.short($0))本场点赞" } ?? "\(room.viewers) 在看")
+                                .font(.caption2).monospacedDigit().lineLimit(1).fixedSize()
+                                .contentTransition(.numericText())
+                                .accessibilityIdentifier("live.room.likes")
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(room.ownerAuthor == nil)
+                .accessibilityLabel("主播 \(room.owner)，打开主页")
+                .accessibilityIdentifier("live.room.owner")
+                if room.ownerAuthor != nil, !ownerFollowed {
+                    Button { Task { await followOwner() } } label: {
+                        ZStack {
+                            Text("关注").opacity(followBusy ? 0 : 1)
+                            if followBusy { ProgressView().controlSize(.mini).tint(.white) }
+                        }
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 12).frame(height: 28)
+                        .background(Capsule().fill(theme.status.danger.color(for: scheme)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(followBusy)
+                    .accessibilityLabel("关注 \(room.owner)")
+                    .accessibilityIdentifier("live.room.follow")
+                }
+            }
+            .padding(.trailing, room.ownerAuthor != nil && !ownerFollowed ? 4 : 12).padding(.leading, 4).padding(.vertical, 4)
+            .foregroundStyle(.primary).ddMediaGlassCapsule()
+            if let followMsg {
+                Text(followMsg).font(.caption2).foregroundStyle(theme.status.warning.color(for: scheme))
+                    .themeShadow(.mediaLabel)
+            }
+        }
+        .layoutPriority(1)   // 主播名 / 本场点赞先占位，放不下的观众条由 header 换行
+    }
+
+    private func followOwner() async {
+        guard let author = room.ownerAuthor, !followBusy, !ownerFollowed else { return }
+        followBusy = true
+        defer { followBusy = false }
+        let failure: String?
+        do { failure = try await bridge.followVideoAuthor(author) } catch { failure = "关注失败：" + error.localizedDescription }
+        DYLiveModel.log("DDLIVE_FOLLOW room=\(room.id) ok=\(failure == nil)")
+        followMsg = failure
+        guard failure != nil else { return }
+        try? await Task.sleep(for: .seconds(3))
+        if followMsg == failure { followMsg = nil }
+    }
+    private func viewerStrip(avatars: Bool) -> some View {
+        HStack(spacing: 6) {
+            if avatars, let tops = stats.topViewers, !tops.isEmpty {
+                HStack(spacing: -8) {
+                    ForEach(Array(tops.prefix(3).enumerated()), id: \.offset) { _, url in
+                        CachedAsyncImage(url: URL(string: url)) { $0.resizable().scaledToFill() }
+                            placeholder: { Color.white.opacity(0.18) }
+                            .frame(width: 30, height: 30).clipShape(Circle())
+                            .overlay(Circle().stroke(.white.opacity(0.55), lineWidth: 1))
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+            if let n = stats.online {
+                Text(DYLiveRoomStats.short(n))
+                    .font(.footnote.weight(.semibold)).monospacedDigit()
+                    .contentTransition(.numericText())
+                    .padding(.horizontal, 10).frame(height: 30)
+                    .background(Capsule().fill(.black.opacity(0.28)))
+                    .accessibilityLabel("\(n) 人在线")
+                    .accessibilityIdentifier("live.room.online")
+            }
+        }
+        .fixedSize()
+    }
+
+    /// 横屏观看 / 退出横屏：真旋转窗口并锁方向，实现见 DYLiveLandscape.swift
+    private var landscapeButton: some View {
+        DYLiveLandscapeButton(tint: theme.media.onMedia.color(for: scheme))
+    }
+
+    /// 铺满 / 还原（预览和进房都一直显示）：画面和屏幕同方向时裁剪铺满（横对横、竖对竖）；方向不同点了画面不变
+    private var fillButton: some View {
+        Button { withAnimation(.easeInOut(duration: 0.2)) { model.fillScreen.toggle() } } label: {
+            Image(systemName: model.fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(theme.media.onMedia.color(for: scheme))
-                .padding(.horizontal, 14).frame(minWidth: 44).frame(height: minHeight)
-                .background(Capsule().fill(theme.media.chromeFill.color(for: scheme)))
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(.black.opacity(0.28)))
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .themeShadow(.floatingPanel)
+        .accessibilityLabel(model.fillScreen ? "还原画面" : "铺满全屏")
+        .accessibilityIdentifier("live.room.fill")
+    }
+
+    /// 退出直播间：官方直播间同款的小 × 圆钮（不再是「返回」胶囊）
+    private func closeX(action: @escaping () -> Void, id: String) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(theme.media.onMedia.color(for: scheme))
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(.black.opacity(0.28)))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("退出直播间")
         .accessibilityIdentifier(id)
     }
 }
@@ -2012,7 +3268,46 @@ enum DYLiveChromePlacement {
         regularWidth && !foldActive
     }
 }
+/// 进房后的横滑（官方直播间同款）：右滑一次清屏，清屏后再右滑退出直播间，左滑恢复界面。
+enum DYLiveRoomSwipe {
+    enum Action: Equatable { case none, clean, leave, restore }
+    /// 横向且够长才算（不跟上滑换台抢）
+    static let minDistance: CGFloat = 70
+    static func isHorizontal(width: CGFloat, height: CGFloat) -> Bool {
+        abs(width) > minDistance && abs(width) > abs(height) * 1.2
+    }
+    static func action(width: CGFloat, clean: Bool) -> Action {
+        if width > 0 { return clean ? .leave : .clean }
+        return clean ? .restore : .none
+    }
+}
 // MARK: - live-close-placement-end
+
+/// 直播间双击点赞冒出的一颗爱心
+struct DYLiveLikeHeart: Identifiable, Equatable {
+    let id: UUID
+    let x: CGFloat
+    let y: CGFloat
+    /// 初始歪斜角度（度），让连点的爱心错开
+    let tilt: Double
+}
+
+private struct DYLiveLikeHeartView: View {
+    let heart: DYLiveLikeHeart
+    let tint: Color
+    @State private var shown = false
+    var body: some View {
+        Image(systemName: "heart.fill")
+            .font(.system(size: 64))
+            .foregroundStyle(tint)
+            .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+            .rotationEffect(.degrees(heart.tilt))
+            .scaleEffect(shown ? 1.0 : 0.3)
+            .opacity(shown ? 0 : 1)
+            .position(x: heart.x, y: heart.y - (shown ? 90 : 0))
+            .onAppear { withAnimation(.easeOut(duration: 0.85)) { shown = true } }
+    }
+}
 
 // MARK: - live-layout-toggle
 enum DYLiveLayoutToggleRole: Equatable {
@@ -2034,8 +3329,12 @@ enum DYLiveLayoutToggle {
     static let composerHeight: CGFloat = 44
     static let composerMaxWidth: CGFloat = 420
 
-    static func returnTopInset(paneMinY: CGFloat, compact: Bool) -> CGFloat {
-        paneMinY > 24 ? 12 : (compact ? 64 : 70)
+    /// statusHidden：进直播间后时间 / 信号已隐藏，头部贴到顶上，但不能压进灵动岛 / 刘海的安全区
+    /// （外屏右上的摄像头由右边距让开）。safeTop 为 0 时仍保留 16pt 的下限。
+    static func returnTopInset(paneMinY: CGFloat, compact: Bool, statusHidden: Bool = false, safeTop: CGFloat = 0) -> CGFloat {
+        if paneMinY > 24 { return 12 }
+        if statusHidden { return max(16, safeTop + 6) }
+        return compact ? 64 : 70
     }
 
     /// 手动整屏只跟着当时那一种分屏。换成另一种分屏、竖屏或不支持时取消。
@@ -2283,7 +3582,7 @@ private struct DYLiveCategories: View {
                                 if selection == zone { Image(systemName: "checkmark").font(.caption) }
                             }
                             .frame(maxWidth: .infinity).frame(height: 46)
-                            .foregroundStyle(theme.media.onMedia.color(for: scheme))
+                            .foregroundStyle(Color.primary)
                             .ddGlassCapsule()
                         }.buttonStyle(.plain)
                     }
@@ -2486,8 +3785,8 @@ private struct DYFollowLiveSheet: View {
     let onLogin: () -> Void
     @StateObject private var model = DYFollowLiveList()
     @State private var foldActive = false
-    private var foreground: Color { theme.media.onMedia.color(for: scheme) }
-    private var secondary: Color { theme.media.onMediaSecondary.color(for: scheme) }
+    private var foreground: Color { Color.primary }
+    private var secondary: Color { Color.secondary }
     private var regularWidth: Bool { hSize == .regular && !foldActive }
     private var sheetDetent: CGFloat {
         DYFollowLiveSheetLayout.sheetHeight(
@@ -2545,11 +3844,11 @@ private struct DYFollowLiveSheet: View {
         .background {
             DYFollowFoldReader { foldActive = $0 }
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.ddBackground.ignoresSafeArea())
         .presentationDetents([.height(sheetDetent)])
-        .presentationBackground(.black)
+        .presentationBackground(Color.ddBackground)
         .presentationDragIndicator(.visible)
-        .preferredColorScheme(.dark)
+
         .task { model.reload(bridge) }
         .onChange(of: bridge.followSession) { _, _ in
             model.rooms = []
@@ -2576,7 +3875,7 @@ private struct DYFollowLiveSheet: View {
                                 HStack(spacing: 8) {
                                     Text("直播中")
                                         .font(.caption2.weight(.bold))
-                                        .foregroundStyle(theme.media.onMedia.color(for: scheme))
+                                        .foregroundStyle(Color.primary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Capsule().fill(theme.status.danger.color(for: scheme)))

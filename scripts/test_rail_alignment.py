@@ -17,7 +17,8 @@ assert 'opticalLeadingInset: theme.media.expandedRailOpticalInset' in feed
 for key, old in [('actionItemSpacing', 6), ('actionGroupSpacing', 10)]:
     value = re.search(r'let '+key+r': CGFloat = ([0-9.]+)', theme)
     assert value and float(value.group(1)) > old, 'spacing must increase: '+key
-assert 'VStack(spacing: theme.media.actionItemSpacing)' in feed
+rail = (root/'DouDuo/DYRailCapsule.swift').read_text()
+assert re.search(r'VStack\(spacing: (?:short \? \d+ : )?theme\.media\.actionItemSpacing\)', rail)
 assert 'VStack(spacing: theme.media.actionGroupSpacing)' in feed
 swift = '''import Foundation
 enum Metrics {
@@ -40,7 +41,7 @@ precondition(Metrics.actionRailHorizontalOffset(isRegular: false, trailingInset:
 print("PASS calibrated optical correction: expanded only")
 '''.replace('FUNC', m.group(0)).replace('OPTICAL', str(optical))
 print(f'PASS captured build84 geometry: residual {corrected-capture["signalCenterX"]:.2f}px; this is calibration, not a new device screenshot')
-scratch = pathlib.Path('$TMPDIR')
+scratch = pathlib.Path(tempfile.gettempdir())
 with tempfile.TemporaryDirectory(prefix='rail-alignment-', dir=scratch) as d:
     p = pathlib.Path(d)
     (p/'main.swift').write_text(swift)

@@ -16,6 +16,42 @@ import UIKit
 
 // MARK: - 1. 全局唯一硬件音频输出引擎（避免多页滑动反复启停 CoreAudio 线程，杜绝双声与后台漏音）
 
+// BEGIN DDAudioInterruptionGate
+/// 非 1x 共享引擎的中断门闩。自动重开只在 clear 时允许；系统不允许恢复时保持锁，直到当前 owner 再次显式 play。
+struct DDAudioInterruptionGate: Equatable {
+    enum Phase: Equatable {
+        case clear
+        case active
+        case endedWithoutResume
+    }
+    var phase: Phase = .clear
+
+    mutating func began() { phase = .active }
+
+    mutating func ended(shouldResume: Bool) {
+        guard phase == .active else { return }
+        phase = shouldResume ? .clear : .endedWithoutResume
+    }
+
+    var allowsAutomaticStart: Bool { phase == .clear }
+
+    mutating func explicitPlay() {
+        if phase == .endedWithoutResume { phase = .clear }
+    }
+}
+// END DDAudioInterruptionGate
+
+// BEGIN DDLoudness
+/// 倍速时补多少 dB。只补加速（不变调加速才掉响度）；速率上限 4x → 最多 3.2 dB。
+/// 系数按 11 条真实抖音音轨离线渲染取中位：1.25x≈0.5 / 1.5x≈0.9 / 2x≈1.6 / 3x≈2.5 dB
+enum DDLoudness {
+    static func compensationDB(rate: Float) -> Float {
+        guard rate > 1.001 else { return 0 }
+        return 1.6 * log2(rate)
+    }
+}
+// END DDLoudness
+
 @MainActor
 final class DDAudioEngineHub {
     static let shared = DDAudioEngineHub()
@@ -23,14 +59,22 @@ final class DDAudioEngineHub {
     let engine = AVAudioEngine()
     let playerNode = AVAudioPlayerNode()
     let timePitch = AVAudioUnitTimePitch()
+    /// 倍速补响度：TimePitch 加速时叠接窗口会削掉一部分能量，2x 实测比原声小 0.5–2.8 dB（11 条真实抖音音轨，
+    /// 这里按倍速补回增益；PeakLimiter 兜住峰值，补完也不会削顶爆音。
+    let loudness = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
 
     private(set) var activeOwner: UUID?
     private var connectedFormat: AVAudioFormat?
     private var isMuted = false
+    private var interruption = DDAudioInterruptionGate()
+    var allowsAutomaticStart: Bool { interruption.allowsAutomaticStart }
 
     private init() {
         engine.attach(playerNode)
         engine.attach(timePitch)
+        engine.attach(loudness)
         timePitch.rate = 1.0
         timePitch.pitch = 0.0
         timePitch.overlap = 8.0
@@ -46,8 +90,20 @@ final class DDAudioEngineHub {
         ) { [weak self] note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
             MainActor.assumeIsolated {
-                if type == .began { self?.playerNode.pause() }
+                guard let self else { return }
+                DYLiveModel.log("DDAUDIOINT \(type == .began ? "began" : "ended") resume=\(shouldResume) app=\(UIApplication.shared.applicationState.rawValue) owner=\(self.activeOwner != nil) gate=\(self.interruption.phase)")
+                switch type {
+                case .began:
+                    self.interruption.began()
+                    self.playerNode.pause()
+                case .ended:
+                    self.interruption.ended(shouldResume: shouldResume)
+                default:
+                    break
+                }
             }
         }
         #endif
@@ -71,6 +127,7 @@ final class DDAudioEngineHub {
         activeOwner = owner
         reconnectGraph(format: format, force: false)
         timePitch.rate = max(0.25, min(4.0, rate))
+        applyLoudness(rate: rate)
         setMuted(muted, owner: owner)
         try ensureRunning()
     }
@@ -85,8 +142,10 @@ final class DDAudioEngineHub {
         if wasRunning { playerNode.stop() }
         engine.disconnectNodeOutput(playerNode)
         engine.disconnectNodeOutput(timePitch)
+        engine.disconnectNodeOutput(loudness)
         engine.connect(playerNode, to: timePitch, format: format)
-        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        engine.connect(timePitch, to: loudness, format: format)
+        engine.connect(loudness, to: engine.mainMixerNode, format: format)
         connectedFormat = format
         if wasRunning, !engine.isRunning {
             try? engine.start()
@@ -96,7 +155,7 @@ final class DDAudioEngineHub {
     func ensureRunning() throws {
         #if canImport(UIKit)
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
         try? session.setActive(true)
         #endif
         if !engine.isRunning {
@@ -104,9 +163,22 @@ final class DDAudioEngineHub {
         }
     }
 
+    /// 当前补的增益（dB），日志用
+    private(set) var loudnessGainDB: Float = 0
+
+    /// 按倍速补响度。同步环每 0.18s 会 ±3% 微调速率，变化不到 0.1 dB，按 0.05x 取整避免反复写参数
+    private func applyLoudness(rate: Float) {
+        let r = (max(0.25, min(4.0, rate)) * 20).rounded() / 20
+        let db = DDLoudness.compensationDB(rate: r)
+        guard abs(db - loudnessGainDB) > 0.01 else { return }
+        loudnessGainDB = db
+        AudioUnitSetParameter(loudness.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, db, 0)
+    }
+
     func setRate(_ rate: Float, owner: UUID) {
         guard activeOwner == owner else { return }
         timePitch.rate = max(0.25, min(4.0, rate))
+        applyLoudness(rate: rate)
     }
 
     func setMuted(_ muted: Bool, owner: UUID) {
@@ -114,6 +186,22 @@ final class DDAudioEngineHub {
         isMuted = muted
         engine.mainMixerNode.outputVolume = muted ? 0.0 : 1.0
     }
+
+    /// 当前 owner 显式要求播放。中断仍在进行时不解锁；系统拒绝恢复之后，这一次调用才清掉锁。
+    func noteExplicitPlaybackRequest() {
+        interruption.explicitPlay()
+    }
+
+    /// 回到前台、音频会话重新激活成功 = 别的 App 的打断已经结束。
+    /// 打断结束的通知不一定送达（别的 App 没带 notifyOthers 就关会话时系统不发 ended），
+    /// 门闩会一直停在 active：引擎永远不出声，原生音轨又关着 → 画面走、没声音。
+    func clearInterruptionAfterForeground() {
+        guard interruption.phase != .clear else { return }
+        DYLiveModel.log("DDAUDIOINT gate-cleared-on-foreground was=\(interruption.phase)")
+        interruption = DDAudioInterruptionGate()
+    }
+
+    var gateDescription: String { "\(interruption.phase)" }
 
     func pause(owner: UUID) {
         guard activeOwner == owner else { return }
@@ -193,7 +281,8 @@ final class DDAudioStream {
         self.asset = asset
     }
 
-    func prepareAndPrewarm(videoItem: AVPlayerItem? = nil) async -> PrepState {
+    /// - Parameter prewarm: 是否预解码开头 2 块。就地交接马上要 seek 到当前位置，开头那 2 块用不上
+    func prepareAndPrewarm(videoItem: AVPlayerItem? = nil, prewarm: Bool = true) async -> PrepState {
         if state != .idle {
             if state == .ready, let videoItem { Self.disableAudioTracks(on: videoItem) }
             return state
@@ -205,13 +294,13 @@ final class DDAudioStream {
         }
         let task = Task<PrepState, Never> { @MainActor [weak self] in
             guard let self else { return .unsupported }
-            return await self.doPrepare(videoItem: videoItem)
+            return await self.doPrepare(videoItem: videoItem, prewarm: prewarm)
         }
         prepTask = task
         return await task.value
     }
 
-    private func doPrepare(videoItem: AVPlayerItem?) async -> PrepState {
+    private func doPrepare(videoItem: AVPlayerItem?, prewarm: Bool) async -> PrepState {
         let startEpoch = epoch
         do {
             let tracks = try await asset.loadTracks(withMediaType: .audio)
@@ -253,6 +342,7 @@ final class DDAudioStream {
             if let videoItem { Self.disableAudioTracks(on: videoItem) }
 
             // 预解码开头 2 块（约 1 秒音频，仅 ~16KB 网络请求），滑入时 0ms 瞬时出声
+            guard prewarm else { return .ready }
             if let b1 = await decodeNextChunk(expectedEpoch: startEpoch) { predecoded.append(b1) }
             if let b2 = await decodeNextChunk(expectedEpoch: startEpoch) { predecoded.append(b2) }
             return .ready
@@ -262,15 +352,37 @@ final class DDAudioStream {
         }
     }
 
-    /// 回退原生声音时要把关掉的音轨重新打开，否则只取消静音也没声
-    static func enableAudioTracks(on item: AVPlayerItem) {
-        for t in item.tracks where t.assetTrack?.mediaType == .audio && !t.isEnabled { t.isEnabled = true }
+    /// 每条视频（AVPlayerItem）的原生音轨我们最后一次设成了开还是关，以及当时有几条音轨。
+    /// **不许读 `AVPlayerItemTrack.isEnabled`**：读它要同步问系统媒体服务、等播放器命令队列排空，系统一忙主线程就干等
+    /// （3.0.5 真机 hang 栈：enableAudioTracks → isEnabled → itemasync_CopyTrackProperty，主线程卡 2.3 秒）。
+    /// 开关状态自己记：新视频的音轨默认开着；状态一样、音轨数也没变就不重复写。
+    private struct TrackState { let enabled: Bool; let count: Int }
+    private static var trackStates: [ObjectIdentifier: (item: Weak<AVPlayerItem>, state: TrackState)] = [:]
+    private final class Weak<T: AnyObject> { weak var value: T?; init(_ v: T) { value = v } }
+
+    private static func setAudioTracks(on item: AVPlayerItem, enabled: Bool) {
+        let audio = item.tracks.filter { $0.assetTrack?.mediaType == .audio }
+        let key = ObjectIdentifier(item)
+        let known = trackStates[key].flatMap { $0.item.value === item ? $0.state : nil }
+        let current = known ?? TrackState(enabled: true, count: audio.count)
+        guard current.enabled != enabled || current.count != audio.count else { return }
+        for t in audio { t.isEnabled = enabled }
+        if trackStates.count > 64 { trackStates = trackStates.filter { $0.value.item.value != nil } }
+        trackStates[key] = (Weak(item), TrackState(enabled: enabled, count: audio.count))
     }
 
-    static func disableAudioTracks(on item: AVPlayerItem) {
-        for t in item.tracks where t.assetTrack?.mediaType == .audio {
-            if t.isEnabled { t.isEnabled = false }
-        }
+    /// 回退原生声音时要把关掉的音轨重新打开，否则只取消静音也没声
+    static func enableAudioTracks(on item: AVPlayerItem) { setAudioTracks(on: item, enabled: true) }
+
+    static func disableAudioTracks(on item: AVPlayerItem) { setAudioTracks(on: item, enabled: false) }
+
+    /// 这一条的原生音轨是不是开着（看自己记的账，不问系统）
+    static func audioTracksEnabled(on item: AVPlayerItem?) -> Bool {
+        guard let item else { return false }
+        guard item.tracks.contains(where: { $0.assetTrack?.mediaType == .audio }) else { return false }
+        let key = ObjectIdentifier(item)
+        guard let e = trackStates[key], e.item.value === item else { return true }
+        return e.state.enabled
     }
 
     func seek(to seconds: Double) {
@@ -418,7 +530,7 @@ final class DDAudioPreloadPool {
     private var byAsset: [ObjectIdentifier: String] = [:]
 
     func prewarm(id: String, asset: AVURLAsset, item: AVPlayerItem) {
-        // 1x 不用引擎，就不预解码音频（省掉滑动时主线程上的解码）
+        // 起播不用引擎，就不预解码音频（省掉滑动时主线程上的解码）
         guard DDSeamlessController.engineWanted, byID[id] == nil else { return }
         let stream = DDAudioStream(asset: asset)
         byID[id] = stream
@@ -478,15 +590,29 @@ final class DDSeamlessController {
     private var isMuted = false
     var onBackgroundEnded: (() -> Void)?
 
-    /// 设置里的播放速度不是 1x 才启用独立音频引擎；1x 直接用 AVPlayer 原生声音。
-    /// 引擎在主线程解码 AAC，1x 下没有收益反而拖慢滑动（1.3.13 卡顿反馈）。
-    nonisolated static var engineWanted: Bool {
-        let rate = UserDefaults.standard.object(forKey: "douyin_playback_rate_v1") as? Double ?? 1
-        return abs(rate - 1) > 0.001
-    }
+    /// 1x 原生声音下第一次变速（长按 2x、上滑取消、锁定）时，就地把这一条的声音交给独立引擎。
+    /// 实测 AVPlayer 带着音轨改速率会冲刷内部音频队列：画面停 50~110ms、声音断一截，长按开始和松手各一次。
+    /// 而播放中关掉音轨本身不停画面，之后改速率也不停。所以：引擎先在画面前方对齐起播
+    /// （TimePitch 前瞻窗口内还没出声，原生声音照常响），引擎刚出声那一刻关原生音轨、画面切到目标速率。
+    /// 之后这一条留在引擎上（松手、再按都是 0ms 切换）；滑走后重新绑定时回到原生声音，不增加平时滑动的开销。
+    private var handoffAllowed = false
+    private var handoffGen: UInt64 = 0
+    private var handoffPending = false
+    /// 声音交接要等流准备好；等太久（在线流首包慢）就先按原生方式变速，交接完成后接着无缝
+    private let handoffNativeFallbackDelay: Double = 0.35
 
+    /// 起播一律用 AVPlayer 原生声音（任何倍速），只在播放中**改速度**（长按加速、锁定、菜单改速）时
+    /// 才就地交给独立引擎（engineHandoff），保住变速不断声不爆音。
+    /// 原生声音才有系统空间音频；以前设置里的速度不是 1x 时整条视频都走引擎，倍速看视频就没了空间音频
+    /// 。引擎在主线程解码，平时不用它也省了滑动开销。
+    /// 交接后这条视频剩下的时间留在引擎上（切回原生会再断一下声），滑到下一条重新用原生声音。
+    nonisolated static var engineWanted: Bool { false }
+    nonisolated static var handoffWanted: Bool { false }
+    nonisolated static var plainNativeRate: Bool { true }
+
+    /// - Parameter engineHandoff: 原生声音时，变速是否允许就地交给独立引擎（画中画要原生声音，不允许）
     func bind(player: AVPlayer, initialPosition: Double?, isActive: Bool, isPlaying: Bool, rate: Float, muted: Bool,
-              useEngine: Bool = DDSeamlessController.engineWanted) {
+              useEngine: Bool = DDSeamlessController.engineWanted, engineHandoff: Bool = false) {
         reset()
         bindGen &+= 1
         let gen = bindGen
@@ -496,19 +622,19 @@ final class DDSeamlessController {
         self.wantPlaying = isActive && isPlaying
         self.isMuted = muted
         self.mode = .preparing
-
         #if DEBUG
-        ddWrite("DDSEAM bind engine=\(useEngine) rate=\(rate)")
+        ddWrite("DDSEAM bind engine=\(useEngine) handoff=\(engineHandoff) rate=\(rate)")
         #endif
-        // 1x：不建音频流，直接走原生声音（预热池里若有这条的流也一并丢掉，音轨重新打开）
+        // 原生声音起播（任何倍速）：不建音频流（预热池里若有这条的流也一并丢掉，音轨重新打开）
         if !useEngine {
             mode = .fallbackAVPlayer
+            handoffAllowed = engineHandoff
             if let asset = player.currentItem?.asset as? AVURLAsset {
                 DDAudioPreloadPool.shared.take(for: asset)?.cancel()
             }
             if let it = player.currentItem { DDAudioStream.enableAudioTracks(on: it) }
             player.isMuted = !wantPlaying || muted
-            if wantPlaying { player.rate = targetRate }
+            if wantPlaying { player.rate = targetRate } else { player.pause() }
             return
         }
 
@@ -579,6 +705,13 @@ final class DDSeamlessController {
             stopEngineOutput()
             videoPlayer?.isMuted = true
             videoPlayer?.pause()
+            // 长按时临时交给引擎的 1x 视频：滑走就还给原生声音，滑回来按 1x 原路起播（流保留，下次长按免准备）
+            if engagedByHandoff {
+                engagedByHandoff = false
+                mode = .fallbackAVPlayer
+                itemTracksObs?.invalidate(); itemTracksObs = nil
+                if let it = videoPlayer?.currentItem { DDAudioStream.enableAudioTracks(on: it) }
+            }
             return
         }
 
@@ -605,7 +738,7 @@ final class DDSeamlessController {
             if wantPlaying { videoPlayer?.rate = targetRate }
         case .fallbackAVPlayer:
             videoPlayer?.isMuted = muted
-            if wantPlaying { videoPlayer?.rate = targetRate }
+            if wantPlaying, let vp = videoPlayer, abs(vp.rate - targetRate) > 0.001 { vp.rate = targetRate }
         }
     }
 
@@ -623,7 +756,175 @@ final class DDSeamlessController {
         case .preparing, .noAudio:
             if wantPlaying { videoPlayer?.rate = newRate }
         case .fallbackAVPlayer:
-            if wantPlaying { videoPlayer?.softRate(newRate) }
+            guard wantPlaying, let vp = videoPlayer else { return }
+            if handoffPending {
+                // 交接中：完成时按最新的 targetRate 起；已经先按原生方式变过速的，原生继续跟着变
+                if handoffNativeFallen, abs(vp.rate - newRate) > 0.001 { vp.softRate(newRate) }
+                return
+            }
+            if vp.rate > 0, abs(vp.rate - newRate) < 0.001 { return }
+            if handoffAllowed, vp.rate > 0 { beginEngineHandoff() }
+            else if Self.plainNativeRate { vp.rate = newRate }
+            else { vp.softRate(newRate) }
+        }
+    }
+
+    // MARK: 原生声音 → 独立引擎（就地交接，见 handoffAllowed）
+
+    private var handoffNativeFallen = false
+    private var engagedByHandoff = false
+
+    /// 作废进行中的交接；交接途中已占用的引擎当场释放（旧任务醒来发现代号变了就直接退出，不再碰引擎）
+    private func cancelHandoff() {
+        let wasPending = handoffPending
+        handoffGen &+= 1
+        handoffPending = false
+        handoffNativeFallen = false
+        if wasPending, mode == .fallbackAVPlayer, DDAudioEngineHub.shared.activeOwner == ownerID {
+            syncTimer?.invalidate(); syncTimer = nil
+            pendingBuffers = 0
+            DDAudioEngineHub.shared.release(owner: ownerID)
+        }
+    }
+
+    /// 变速时交给引擎的这一条，就地把声音还给 AVPlayer 原生音轨（离开 App 前调用：系统画中画只认原生声音）。
+    /// 引擎停、原生音轨开、按当前目标速率继续；之后在前台再变速还会重新交给引擎。
+    /// - Returns: 真的从引擎（或进行中的交接）切回来了才返回 true
+    @discardableResult
+    func returnToNativeAudio(reason: String) -> Bool {
+        guard mode == .fallbackAVPlayer || (mode == .engaged && engagedByHandoff) else { return false }
+        let wasPending = handoffPending
+        let wasEngaged = mode == .engaged
+        guard wasPending || wasEngaged else { return false }
+        let heard = currentMediaTime
+        if wasPending { cancelHandoff() }
+        if wasEngaged {
+            stopEngineOutput()
+            engagedByHandoff = false
+            mode = .fallbackAVPlayer
+            itemTracksObs?.invalidate(); itemTracksObs = nil
+        }
+        guard let vp = videoPlayer else { return true }
+        if let it = vp.currentItem { DDAudioStream.enableAudioTracks(on: it) }
+        vp.isMuted = isMuted
+        if wantPlaying, abs(vp.rate - targetRate) > 0.001 { vp.rate = targetRate }
+        DYLiveModel.log("DDSEAM back-to-native reason=\(reason) engaged=\(wasEngaged) pending=\(wasPending) rate=\(targetRate) v=\(String(format: "%.2f", vp.currentTime().seconds)) a=\(heard.map { String(format: "%.2f", $0) } ?? "-")")
+        return true
+    }
+
+    private func beginEngineHandoff() {
+        guard let vp = videoPlayer, let item = vp.currentItem, let asset = item.asset as? AVURLAsset else {
+            handoffAllowed = false
+            videoPlayer?.softRate(targetRate)
+            return
+        }
+        cancelHandoff()
+        handoffPending = true
+        let hGen = handoffGen, gen = bindGen
+        let audioStream = stream ?? DDAudioPreloadPool.shared.take(for: asset) ?? DDAudioStream(asset: asset)
+        stream = audioStream
+        let started = CACurrentMediaTime()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + handoffNativeFallbackDelay) { [weak self] in
+            guard let self, self.handoffGen == hGen, self.handoffPending, self.wantPlaying,
+                  let vp = self.videoPlayer else { return }
+            self.handoffNativeFallen = true
+            DYLiveModel.log("DDSEAM handoff slow → native rate \(self.targetRate)")
+            if abs(vp.rate - self.targetRate) > 0.001 { vp.softRate(self.targetRate) }
+        }
+
+        feedTask?.cancel()
+        feedTask = Task { @MainActor [weak self] in
+            // 不传 videoItem：准备好时不能马上关原生音轨，要等引擎出声那一刻
+            let prep = await audioStream.prepareAndPrewarm(prewarm: false)
+            guard let self, self.handoffGen == hGen, self.bindGen == gen, self.mode == .fallbackAVPlayer else { return }
+            guard prep == .ready, let fmt = audioStream.pcmFormat else {
+                // 无音轨 / 格式不支持：这一条以后都按原生方式变速
+                DYLiveModel.log("DDSEAM handoff unavailable prep=\(prep)")
+                self.handoffAllowed = false
+                self.abortHandoff(hGen)
+                return
+            }
+            await self.completeEngineHandoff(stream: audioStream, format: fmt, hGen: hGen, gen: gen, started: started)
+        }
+    }
+
+    /// 交接失败：释放引擎，原生声音按当前目标速率继续。已被别处作废（暂停 / 滑走 / 重新绑定）的旧交接什么都不做。
+    private func abortHandoff(_ hGen: UInt64) {
+        guard handoffGen == hGen, handoffPending else { return }
+        cancelHandoff()
+        if wantPlaying, let vp = videoPlayer, abs(vp.rate - targetRate) > 0.001 { vp.softRate(targetRate) }
+    }
+
+    private func completeEngineHandoff(stream: DDAudioStream, format: AVAudioFormat,
+                                       hGen: UInt64, gen: UInt64, started: CFTimeInterval) async {
+        let hub = DDAudioEngineHub.shared
+        func live() -> Bool {
+            handoffGen == hGen && bindGen == gen && wantPlaying && mode == .fallbackAVPlayer && videoPlayer != nil
+        }
+        guard live(), hub.allowsAutomaticStart, let vp = videoPlayer else { abortHandoff(hGen); return }
+        pendingBuffers = 0
+        // 出声前引擎按画面当前速率走（和原生声音同速），切换那一刻两边一起换到目标速率
+        let nativeRate = Double(max(vp.rate, 0.25))
+        do {
+            try hub.acquire(owner: ownerID, format: format, rate: Float(nativeRate), muted: isMuted)
+        } catch {
+            handoffAllowed = false
+            abortHandoff(hGen)
+            return
+        }
+        // 引擎从 play() 到真正出声隔着 TimePitch 前瞻窗口；再留一点给解码首块。
+        // 从画面「那时会走到的位置」开始解码，原生声音在此期间照常响。
+        let lead = max(0.02, min(0.12, hub.timePitch.latency))
+        stream.seek(to: vp.currentTime().seconds + (lead + 0.05) * nativeRate)
+        let epoch = stream.epoch
+        // 一块约 0.5~0.9 秒声音，够撑到切换后喂包循环接上
+        await enqueueOneChunk(gen: gen, streamEpoch: epoch)
+        guard live(), pendingBuffers > 0, hub.activeOwner == ownerID else { abortHandoff(hGen); return }
+
+        // 等画面走到「引擎出声时正好对上」的那一刻再 play
+        let wait = (stream.anchorMediaTime - vp.currentTime().seconds) / nativeRate - lead
+        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(min(wait, 0.5) * 1_000_000_000)) }
+        guard live(), hub.activeOwner == ownerID else { abortHandoff(hGen); return }
+        try? hub.ensureRunning()
+        hub.playerNode.play()
+        try? await Task.sleep(nanoseconds: UInt64(lead * 1_000_000_000))
+        guard live(), hub.activeOwner == ownerID else { abortHandoff(hGen); return }
+
+        // 引擎此刻出声：关原生音轨、画面切到目标速率——两步都不冲刷画面
+        guard let vpNow = videoPlayer, let item = vpNow.currentItem else { abortHandoff(hGen); return }
+        DDAudioStream.disableAudioTracks(on: item)
+        vpNow.isMuted = true
+        hub.setRate(targetRate, owner: ownerID)   // 交接途中可能已经松手 / 改速
+        hub.setMuted(isMuted, owner: ownerID)
+        vpNow.rate = targetRate
+        mode = .engaged
+        engagedByHandoff = true
+        handoffPending = false
+        handoffNativeFallen = false
+        itemTracksObs = item.observe(\.tracks, options: [.new]) { [weak self] it, _ in
+            DispatchQueue.main.async {
+                guard let self, self.bindGen == gen, self.mode == .engaged else { return }
+                DDAudioStream.disableAudioTracks(on: it)
+            }
+        }
+        let drift = vpNow.currentTime().seconds - (currentMediaTime ?? .nan)
+        DYLiveModel.log("DDSEAM handoff done in \(Int((CACurrentMediaTime() - started) * 1000))ms rate=\(targetRate) wait=\(Int(wait * 1000))ms drift=\(Int(drift * 1000))ms")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.mode == .engaged, let vp = self.videoPlayer, let a = self.currentMediaTime else { return }
+            DYLiveModel.log("DDSEAM handoff +1s drift=\(Int((vp.currentTime().seconds - a) * 1000))ms rate=\(vp.rate)")
+        }
+        startSyncLoop()
+        await feedLoop(stream: stream, gen: gen, streamEpoch: epoch)
+    }
+
+    private func feedLoop(stream: DDAudioStream, gen: UInt64, streamEpoch: UInt64) async {
+        while !Task.isCancelled && bindGen == gen && stream.epoch == streamEpoch {
+            if pendingBuffers < maxBufferedChunks && !stream.reachedEOF {
+                await enqueueOneChunk(gen: gen, streamEpoch: streamEpoch)
+            } else {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
         }
     }
 
@@ -649,7 +950,10 @@ final class DDSeamlessController {
         case .engaged:
             videoPlayer?.isMuted = true
             let hub = DDAudioEngineHub.shared
-            if hub.activeOwner == ownerID, pendingBuffers > 0 {
+            if hub.activeOwner == ownerID {
+                hub.noteExplicitPlaybackRequest()
+            }
+            if hub.activeOwner == ownerID, pendingBuffers > 0, hub.allowsAutomaticStart {
                 try? hub.ensureRunning()
                 hub.setRate(targetRate, owner: ownerID)
                 hub.setMuted(muted, owner: ownerID)
@@ -666,13 +970,24 @@ final class DDSeamlessController {
             videoPlayer?.isMuted = true
             videoPlayer?.rate = targetRate
         case .fallbackAVPlayer:
+            if let it = videoPlayer?.currentItem { DDAudioStream.enableAudioTracks(on: it) }
             videoPlayer?.isMuted = muted
             videoPlayer?.rate = targetRate
         }
     }
 
+    /// 前后台排查日志：声音现在走哪条路、引擎在不在跑、原生音轨开没开
+    func audioDiag() -> String {
+        let hub = DDAudioEngineHub.shared
+        let vp = videoPlayer
+        let tracks = vp?.currentItem?.tracks.filter { $0.assetTrack?.mediaType == .audio } ?? []
+        let s = AVAudioSession.sharedInstance()
+        return "mode=\(mode) handoff=\(engagedByHandoff) want=\(wantPlaying) owner=\(hub.activeOwner == ownerID) engine=\(hub.engine.isRunning) node=\(hub.playerNode.isPlaying) pend=\(pendingBuffers) gate=\(hub.gateDescription) vMuted=\(vp?.isMuted.description ?? "-") vRate=\(vp?.rate ?? -1) tcs=\(vp?.timeControlStatus.rawValue ?? -1) aTracks=\((DDAudioStream.audioTracksEnabled(on: vp?.currentItem) ? tracks.count : 0))/\(tracks.count) cat=\(s.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")) other=\(s.isOtherAudioPlaying) route=\(s.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+"))"
+    }
+
     func pause() {
         wantPlaying = false
+        cancelHandoff()
         syncTimer?.invalidate()
         DDAudioEngineHub.shared.pause(owner: ownerID)
         videoPlayer?.pause()
@@ -727,7 +1042,7 @@ final class DDSeamlessController {
             return nil
         }
         let hub = DDAudioEngineHub.shared
-        let heard = stream.anchorMediaTime + consumed - hub.timePitch.latency - hub.hardwareOutputLatency * Double(targetRate)
+        let heard = stream.anchorMediaTime + consumed - hub.timePitch.latency - hub.loudness.latency - hub.hardwareOutputLatency * Double(targetRate)
         return max(0, heard)
     }
 
@@ -764,8 +1079,9 @@ final class DDSeamlessController {
             // 先塞入开头 2 块再启动 playerNode
             await self.enqueueOneChunk(gen: gen, streamEpoch: streamEpoch)
             await self.enqueueOneChunk(gen: gen, streamEpoch: streamEpoch)
-            guard self.bindGen == gen, self.wantPlaying else { return }
-            if self.shouldPlayAudioNow() {
+            guard self.bindGen == gen, self.wantPlaying,
+                  DDAudioEngineHub.shared.activeOwner == self.ownerID else { return }
+            if self.shouldPlayAudioNow(), DDAudioEngineHub.shared.allowsAutomaticStart {
                 try? DDAudioEngineHub.shared.ensureRunning()
                 DDAudioEngineHub.shared.playerNode.play()
                 // 已缓冲就绪时等 TimePitch 前瞻窗口（~85ms）出声同刻再推进画面，消除起播 ~85ms 超前
@@ -777,14 +1093,7 @@ final class DDSeamlessController {
             guard self.bindGen == gen, self.wantPlaying else { return }
             self.videoPlayer?.rate = self.targetRate
             self.startSyncLoop()
-
-            while !Task.isCancelled && self.bindGen == gen && stream.epoch == streamEpoch {
-                if self.pendingBuffers < self.maxBufferedChunks && !stream.reachedEOF {
-                    await self.enqueueOneChunk(gen: gen, streamEpoch: streamEpoch)
-                } else {
-                    try? await Task.sleep(nanoseconds: 40_000_000)
-                }
-            }
+            await self.feedLoop(stream: stream, gen: gen, streamEpoch: streamEpoch)
         }
     }
 
@@ -825,6 +1134,7 @@ final class DDSeamlessController {
         guard mode == .engaged, wantPlaying, let stream else { return }
         let hub = DDAudioEngineHub.shared
         guard hub.activeOwner == ownerID else { return }
+        guard hub.allowsAutomaticStart else { return }
 
         // 后台听书模式：处理后台播完单曲循环或切下一首
         if DDPlayback.bgPlay && UIApplication.shared.applicationState == .background {
@@ -868,6 +1178,7 @@ final class DDSeamlessController {
     }
 
     private func stopEngineOutput() {
+        cancelHandoff()
         feedTask?.cancel()
         feedTask = nil
         syncTimer?.invalidate()
@@ -882,9 +1193,15 @@ final class DDSeamlessController {
         stopEngineOutput()
         itemStatusObs?.invalidate(); itemStatusObs = nil
         itemTracksObs?.invalidate(); itemTracksObs = nil
+        // 交接给引擎的 1x 视频把原生音轨关了：交还播放器前重新打开
+        if engagedByHandoff, let it = videoPlayer?.currentItem { DDAudioStream.enableAudioTracks(on: it) }
+        engagedByHandoff = false
+        handoffAllowed = false
         stream?.cancel()
         stream = nil
         videoPlayer = nil
+        // 回调闭包捕获了整页（含 @State 播放器），不清掉就成环：页面拆了播放器也放不掉
+        onBackgroundEnded = nil
         mode = .preparing
     }
 }

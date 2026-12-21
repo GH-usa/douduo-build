@@ -238,12 +238,12 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertIn("acceptsLateReplay", bridge)
         self.assertIn("surfaceMayStart", bridge)
         self.assertIn("func rebuildPlayerAfterInterruption()", bridge)
-        self.assertIn("retired.delegate = nil", bridge)
+        self.assertIn("player?.delegate = nil", bridge)
         self.assertIn("activePlayer.accepts", bridge)
         self.assertIn("func installFreshPlayer()", bridge)
         install = bridge.split("func installFreshPlayer()", 1)[1].split("func completeHandoff", 1)[0]
         self.assertNotIn(".stop()", install)
-        self.assertIn("retired.drawable = nil", install)
+        self.assertIn("release.detach()", install)
         self.assertIn("player.delegate = self", install)
         self.assertNotIn("player.drawable", install)
         self.assertNotIn("ready?()", install)
@@ -263,7 +263,10 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertIn("PLAYER-REBUILD-FAILED", bridge)
         self.assertIn("STALE-CALLBACK rejected", bridge)
         self.assertIn("stopCompletionLimit", page)
-        self.assertEqual(page.count("VLCPlayerController()"), 1)
+        # 当前一路 + 预加载下一间的一路；第二个只能在预加载里建
+        self.assertEqual(page.count("VLCPlayerController()"), 2)
+        warm = page.split("func updateWarmNext()", 1)[1].split("func releaseWarm(", 1)[0]
+        self.assertEqual(warm.count("VLCPlayerController()"), 1)
         stop = page.split("func stop()", 1)[1].split("func reset()", 1)[0]
         self.assertIn("suspended = false", stop)
         self.assertIn("vlc.stop()", stop)
@@ -274,6 +277,11 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertIn(".pause()", background_pause)
         self.assertNotIn("setActive(false", background_pause)
         messages = (ROOT / "DouDuo/DouyinMessages.swift").read_text()
+        # Classic native sharing keeps playing; upstream native and web covers pause.
+        native_share = messages.split("struct DYForwardPresentation:", 1)[1].split("struct DYForwardMenu:", 1)[0]
+        self.assertNotIn("pauseAll", native_share)
+        self.assertIn("if !usesClassicLayout && bubbleAnchor == nil && !fromOfflineLibrary { DDPlayback.shared.pauseAll(reason: .cover) }", messages)
+        self.assertIn("if !usesClassicLayout && bubbleAnchor == nil && !fromOfflineLibrary { DDPlayback.shared.releaseCover() }", messages)
         self.assertEqual(messages.count("pauseAll(reason: .cover)"), 2)
         self.assertNotIn("DDPlayback.shared.pauseAll()", messages)
         plist = (ROOT / "DouDuo/Info.plist").read_text()

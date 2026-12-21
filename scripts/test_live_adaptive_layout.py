@@ -52,6 +52,18 @@ check(bookLandscape.interaction == CGRect(x: 440, y: 0, width: 360, height: 400)
 check(!overlaps(bookLandscape.video, bookHinge.frame), "layout B video excludes the hinge")
 check(!overlaps(bookLandscape.interaction, bookHinge.frame), "layout B interaction excludes the hinge")
 
+let tableSurface = DYLiveAdaptiveLayoutEngine.interactionSurface(video: tableLandscape.video, interaction: tableLandscape.interaction, book: false)
+let bookSurface = DYLiveAdaptiveLayoutEngine.interactionSurface(video: bookLandscape.video, interaction: bookLandscape.interaction, book: true)
+check(tableSurface == CGRect(x: 0, y: 400, width: 400, height: 400), "lower surface begins at the fold center")
+check(bookSurface == CGRect(x: 400, y: 0, width: 400, height: 400), "right surface begins at the fold center")
+check(!overlaps(bookSurface, bookLandscape.video) && !overlaps(tableSurface, tableLandscape.video), "paint stays outside the video")
+let tableFeed = DYLiveAdaptiveLayoutEngine.videoCommentPanes(video: tableLandscape.video, panel: tableLandscape.interaction, book: false)
+let bookFeed = DYLiveAdaptiveLayoutEngine.videoCommentPanes(video: bookLandscape.video, panel: bookLandscape.interaction, book: true)
+check(tableFeed.video == CGRect(x: 0, y: 0, width: 400, height: tableHinge.frame.midY) && tableFeed.panel == tableSurface, "tabletop feed fills both sides up to the fold center")
+check(bookFeed.video == CGRect(x: 0, y: 0, width: bookHinge.frame.midX, height: 400) && bookFeed.panel == bookSurface, "book feed fills both sides up to the fold center")
+check(DYLiveAdaptiveLayoutEngine.occupiesDisplay(scene: bookBounds, display: bookBounds), "full-screen scene allows half-fold layout")
+check(!DYLiveAdaptiveLayoutEngine.occupiesDisplay(scene: CGRect(x: 400, y: 0, width: 400, height: 400), display: bookBounds), "system split does not auto-open the half-fold panel")
+
 let bookPortrait = decide(bookBounds, .partiallyOpen, [bookHinge], portrait)
 check(bookPortrait.layout == .layoutB, "book portrait uses layout B")
 check(bookPortrait.video == bookLandscape.video && bookPortrait.interaction == bookLandscape.interaction, "book portrait uses the same panes")
@@ -414,7 +426,9 @@ class LiveAdaptiveLayoutTests(unittest.TestCase):
     def test_live_feed_keeps_one_surface(self):
         room = (ROOT / "DouDuo/DouyinLiveRoom.swift").read_text()
         feed = room.split("struct DYLiveFeed: View", 1)[1].split("private struct DYLiveRoomPage", 1)[0]
-        self.assertEqual(feed.count("VLCPlayerSurface("), 1)
+        # 只有一个画面挂载点；挂的是当前这一路自己的视图（换到预加载的下一间时整块搬进来）
+        self.assertEqual(feed.count("DYLiveVideoHost("), 1)
+        self.assertEqual(feed.count("VLCPlayerSurface("), 0)
         self.assertIn("DYLiveAdaptiveLayoutEngine.decide", feed)
         self.assertIn("DYLiveAdaptiveLayoutEngine.stabilize", feed)
         self.assertIn("presentationSize", feed)
@@ -430,11 +444,12 @@ class LiveAdaptiveLayoutTests(unittest.TestCase):
         self.assertEqual(feed.count("DYLiveLayoutAVideo.frame"), 1)
         self.assertIn(": shown.video", feed)
         self.assertIn("pages(video: shown.video, interaction: shown.interaction", feed)
-        self.assertIn("shown.layout == .existing && currentRoom?.portrait == true", feed)
+        # 铺满完全由按钮决定（model.fillScreen）；横竖方向不同不铺由 DYVideoFit.vlcScale 保证
+        self.assertIn("let fillWidth = model.fillScreen", feed)
         self.assertIn(".frame(width: videoFrame.width, height: videoFrame.height)", feed)
         self.assertIn(".position(x: videoFrame.midX, y: videoFrame.midY)", feed)
         self.assertNotIn(".frame(width: shown.video.width, height: shown.video.height)", feed)
-        surface = feed.split("VLCPlayerSurface(", 1)[1].split("if model.rooms.isEmpty", 1)[0]
+        surface = feed.split("DYLiveVideoHost(", 1)[1].split("if model.rooms.isEmpty", 1)[0]
         self.assertNotIn("mediaPlayer.drawable", surface)
         self.assertNotIn(".play(", surface)
         self.assertNotIn(".replace(", surface)
@@ -442,6 +457,7 @@ class LiveAdaptiveLayoutTests(unittest.TestCase):
         self.assertEqual(page.count("DouyinLiveAmbientBackground("), 1)
         self.assertIn("if isCurrent, let axis = ambientAxis", page)
         self.assertNotIn("VLCPlayerSurface(", page)
+        self.assertNotIn("DYLiveVideoHost(", page)
         self.assertNotIn("vlc.", page)
 
     def test_late_video_size_does_not_restart_playback(self):
@@ -466,7 +482,7 @@ class LiveAdaptiveLayoutTests(unittest.TestCase):
         self.assertNotIn("portrait", layout)
         self.assertNotIn(".play(", layout)
         self.assertNotIn(".replace(", layout)
-        self.assertIn("vlc.onVideoSize", room)
+        self.assertIn("c.onVideoSize", room)
         self.assertIn("playbackVideoSize = .zero", room)
         self.assertIn("onVideoSize?(next)", bridge)
 
