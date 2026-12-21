@@ -1,4 +1,4 @@
-name: diag-douduo
+name: build-douduo
 on: workflow_dispatch
 jobs:
   build:
@@ -9,39 +9,44 @@ jobs:
       - name: Select Xcode
         run: |
           ls /Applications | grep -i xcode || true
-          X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
-          echo "picked $X"
-          sudo xcode-select -s "$X" || true
+          LATEST=$(ls /Applications | grep -E '^Xcode_[0-9]+(\.[0-9]+)*\.app$' | sort -V | tail -1)
+          echo "picking $LATEST"
+          sudo xcode-select -s "/Applications/$LATEST"
           xcodebuild -version
-          sw_vers
+          xcodebuild -showsdks | grep -i iphoneos
       - name: Install xcodegen
         run: brew install xcodegen
       - name: Cache VLCKit
-        id: vc
         uses: actions/cache@v4
         with:
           path: Vendor/VLCKit/VLCKit-all.xcframework
-          key: vlckit-375-arm64-v1
+          key: vlckit-375-arm64
       - name: Fetch VLCKit
-        if: steps.vc.outputs.cache-hit != 'true'
         run: bash scripts/fetch-vlckit.sh
       - name: Generate project
         run: xcodegen generate
       - name: Build
         run: |
-          set +e
-          xcodebuild -project DouDuo.xcodeproj -scheme DouDuo -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO build > build.log 2>&1
-          RC=$?
-          echo "xcodebuild rc=$RC"
-          grep -E "error:" build.log | sort -u > errors.txt || true
-          wc -l errors.txt
-          head -250 errors.txt
-          exit 0
+          set -o pipefail
+          xcodebuild -project DouDuo.xcodeproj -scheme DouDuo -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO build 2>&1 | tee build.log
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/DouDuo.app Payload/
+          strip -x Payload/DouDuo.app/Frameworks/MobileVLCKit.framework/MobileVLCKit 2>/dev/null || true
+          zip -qry DouDuo-3.1.0-ios17.ipa Payload
+          ls -lh DouDuo-3.1.0-ios17.ipa
+          plutil -p Payload/DouDuo.app/Info.plist | grep -E 'MinimumOSVersion|CFBundleShortVersionString|CFBundleVersion|CFBundleIdentifier' || true
+          vtool -show-build Payload/DouDuo.app/DouDuo 2>/dev/null | head -20 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: diag-logs
+          name: DouDuo-3.1.0-ios17
           path: |
+            DouDuo-3.1.0-ios17.ipa
             build.log
-            errors.txt
-          retention-days: 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
