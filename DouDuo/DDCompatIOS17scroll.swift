@@ -97,7 +97,7 @@ struct DDScrollPhaseProbe: UIViewRepresentable {
         }
 
         func attach() {
-            guard let coordinator else { return }
+            guard let coordinator, hooked == nil else { return }
             if let scrollView = ancestorScrollView() ?? nearestScrollView() {
                 hook(scrollView, coordinator)
             }
