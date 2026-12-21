@@ -96,7 +96,7 @@ private struct DYRailSlotFrame: ViewModifier {
     let onFrame: ((CGRect) -> Void)?
     func body(content: Content) -> some View {
         if let onFrame {
-            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onFrame($0) }
+            content.ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onFrame($0) }
         } else { content }
     }
 }

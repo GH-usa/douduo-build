@@ -122,12 +122,12 @@ struct DYNavTintGlass: ViewModifier {
             content
                 .background(LinearGradient(colors: DYNavTint.rainbowColors, startPoint: .top, endPoint: .bottom)
                     .opacity(0.55), in: Capsule())
-                .glassEffect(.regular, in: .capsule)
+                .ddGlass(.regular, in: .capsule)
         default:
             let outline = t.needsOutline(custom: custom)
             let edge = theme.media.onMedia.color(for: .dark)
             content
-                .glassEffect(.regular.tint((t.solid(custom: custom) ?? Color.black).opacity(t.tintOpacity)), in: .capsule)
+                .ddGlass(.regular.tint((t.solid(custom: custom) ?? Color.black).opacity(t.tintOpacity)), in: .capsule)
                 // 深色底（黑 / 深色自定义）压在黑画面上看不出轮廓：描一圈细亮边 + 淡外发光把胶囊勾出来
                 .overlay { if outline { Capsule().strokeBorder(edge.opacity(0.22), lineWidth: 0.75) } }
                 .shadow(color: edge.opacity(outline ? 0.12 : 0), radius: 6)

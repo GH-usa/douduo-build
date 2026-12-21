@@ -86,7 +86,7 @@ struct DYSearchPresentation: ViewModifier {
         .background {
             GeometryReader { proxy in
                 Color.clear
-                    .onGeometryChange(for: Bool.self) { geometry in
+                    .ddOnGeometryChange(for: Bool.self) { geometry in
                         DYDuoMetrics.isDuoHardware && geometry.size.width > geometry.size.height
                             && geometry.size.width >= 700 && geometry.size.height >= 600
                     } action: { measuredSplit = $0 }
@@ -534,7 +534,7 @@ struct DYLoadOnScrollBottom: ViewModifier {
     @State private var userScrolled = false
     func body(content: Content) -> some View {
         content
-            .onScrollPhaseChange { _, phase in if phase == .interacting { userScrolled = true } }
+            .ddOnScrollPhaseChange { _, phase in if phase == .interacting { userScrolled = true } }
             .onChange(of: lastVisible && userScrolled) { _, ready in
                 guard ready else { return }
                 userScrolled = false

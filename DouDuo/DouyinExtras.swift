@@ -1265,7 +1265,7 @@ struct DYGrid: View {
                 }
                 onLoadMore()
             }
-            .onScrollPhaseChange { _, phase in
+            .ddOnScrollPhaseChange { _, phase in
                 if loadOnlyOnUserScroll, phase == .interacting { userScrolled = true }
             }
             .overlay(alignment: .bottom) {
@@ -1279,7 +1279,7 @@ struct DYGrid: View {
                             .padding(.horizontal, 16).padding(.vertical, 10)
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .ddGlass(.regular.interactive(), in: .capsule)
                     .padding(.bottom, 20)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .accessibilityIdentifier("douyin.author.jumpRecent")
@@ -2109,7 +2109,7 @@ struct DYSearchScreen: View {
         NavigationStack {
             searchContent
                 .modifier(DYSearchBackToolbar(onBack: { if let onClose { onClose() } else { dismiss() } }))
-                .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+                .toolbarBackground(.hidden, for: .navigationBar)
         }
         // 左缘右滑返回；Duo 内屏左右分栏时搜索在右半屏，左缘是分界线，不挂
         .dyEdgeBack(enabled: !edgeIsSplitDivider) { if let onClose { onClose() } else { dismiss() } }

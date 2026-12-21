@@ -357,7 +357,7 @@ private struct DYIslandSideAvoidBox<Content: View>: View {
             // 量未平移的布局框，平移不会反过来影响测量
             .background {
                 Color.clear
-                    .onGeometryChange(for: Probe.self) { proxy in
+                    .ddOnGeometryChange(for: Probe.self) { proxy in
                         var regions: [CGRect] = []
                         if #available(iOS 27.1, *) {
                             for r in proxy.reservedRegions(kind: .occlusion) where r.isActive {
@@ -405,7 +405,7 @@ private struct DYRailReservedNudgeBox<Content: View>: View {
             // Measure the unshifted wrapper so our own translation cannot cause feedback.
             .background {
                 Color.clear
-                    .onGeometryChange(for: CGSize.self) { proxy in
+                    .ddOnGeometryChange(for: CGSize.self) { proxy in
                         DYReservedNudge.offset(in: proxy, railEdge: railEdge, layoutDirection: layoutDirection, verticalSpace: verticalSpace)
                     } action: { new in
                         if hypot(new.width - nudge.width, new.height - nudge.height) > 0.5 { nudge = new }
@@ -996,7 +996,7 @@ extension View {
         else { self }
     }
     @ViewBuilder func dyPanelGlass<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) { self.glassEffect(.regular, in: shape) }
+        if #available(iOS 26.0, *) { self.ddGlass(.regular, in: shape) }
         else { self.background(.ultraThinMaterial, in: shape) }
     }
 }
@@ -1069,7 +1069,7 @@ struct DYHingeStateRoot: ViewModifier {
                              DYDuoMetrics.isDuoHardware && (closed || (fullyOpen && compactWindow)))
                 .environment(\.dyDuoLandscapeWindow,
                              DYDuoMetrics.isDuoHardware && fullyOpen && !compactWindow)
-                .onGeometryChange(for: Bool.self) { geo in
+                .ddOnGeometryChange(for: Bool.self) { geo in
                     // Use the app window, including half-width Split View panes.
                     let insets = geo.safeAreaInsets
                     let width = geo.size.width + insets.leading + insets.trailing

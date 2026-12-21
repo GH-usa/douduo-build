@@ -4273,54 +4273,57 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
 
     private var systemTabs: some View {
         TabView(selection: Binding(get: { mainTab }, set: { mainTab = $0 })) {
-            Tab("我的", systemImage: "person.crop.circle", value: DYMainTab.mine) {
-                DYMineScreen(bridge: bridge,
-                             onLogin: { reloadAfterLogin() },
-                             onAuthor: { item in
-                                 mainTab = .home
-                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { authorTarget = item.author }
-                             },
-                             onMessages: { mainTab = .messages })
-                    .environment(\.dyMineVisible, mainTab == .mine)
-                    .tint(nil)
-            }
-            Tab("消息", systemImage: "bubble.left.and.bubble.right", value: DYMainTab.messages) {
-                DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
-                    mainTab = .home
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: url) }
-                }, forwardedShare: forwardedChat)
+            
+            DYMineScreen(bridge: bridge,
+                         onLogin: { reloadAfterLogin() },
+                         onAuthor: { item in
+                             mainTab = .home
+                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { authorTarget = item.author }
+                         },
+                         onMessages: { mainTab = .messages })
+                .environment(\.dyMineVisible, mainTab == .mine)
                 .tint(nil)
-            }
+            .tabItem { Label("我的", systemImage: "person.crop.circle") }
+            .tag(DYMainTab.mine)
+            
+            DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
+                mainTab = .home
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: url) }
+            }, forwardedShare: forwardedChat)
+            .tint(nil)
             .badge(noticeUnread)
-            Tab("首页", systemImage: "house", value: DYMainTab.home) {
-                NavigationStack {
-                    layoutRoot
-                        .background { DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }).allowsHitTesting(false) }
-                        .ignoresSafeArea(.container, edges: presentsLandscapeComments ? [.top, .horizontal]
-                                         : hidesCommentStatus ? .horizontal : [])
-                        .coordinateSpace(.named("douduo.feed"))
-                        .environment(\.duoSystemBars, true)
-                        .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
-                        .environment(\.duoVisibleVideo, $visibleVideo)
-                        .environment(\.duoCleanScreen, cleanScreen)
-                        .environment(\.dyClassicBottomBar, conceptMode || hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
-                        .environment(\.dyConceptChrome, conceptMode)
-                        // Non-folding devices use the custom header. An empty native
-                        // navigation bar would intercept its taps and cover Search.
-                        .toolbarVisibility(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
-                        .toolbarBackgroundVisibility(.hidden, for: .navigationBar, .bottomBar)
-                        .toolbarColorScheme(.dark, for: .navigationBar, .bottomBar)
-                        .toolbarMinimizationBehavior(.never, for: .navigationBar)
-                        .scrollEdgeEffectHidden(true, for: .all)
-                        // Hide the underlying native selector for compact
-                        // sheets too, so dismissing comments does not restore
-                        // a previously expanded tab picker over the video rail.
-                        .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))
-                        .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
-                                                     usesHorizontalStatus: horizontalCommentStatus))
-                }
-                .tint(nil)
+            .tabItem { Label("消息", systemImage: "bubble.left.and.bubble.right") }
+            .tag(DYMainTab.messages)
+            
+            NavigationStack {
+                layoutRoot
+                    .background { DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }).allowsHitTesting(false) }
+                    .ignoresSafeArea(.container, edges: presentsLandscapeComments ? [.top, .horizontal]
+                                     : hidesCommentStatus ? .horizontal : [])
+                    .coordinateSpace(.named("douduo.feed"))
+                    .environment(\.duoSystemBars, true)
+                    .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
+                    .environment(\.duoVisibleVideo, $visibleVideo)
+                    .environment(\.duoCleanScreen, cleanScreen)
+                    .environment(\.dyClassicBottomBar, conceptMode || hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
+                    .environment(\.dyConceptChrome, conceptMode)
+                    // Non-folding devices use the custom header. An empty native
+                    // navigation bar would intercept its taps and cover Search.
+                    .toolbar(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
+                    .toolbarBackground(.hidden, for: .navigationBar, .bottomBar)
+                    .toolbarColorScheme(.dark, for: .navigationBar, .bottomBar)
+                    .ddToolbarMinimizationNever()
+                    .ddScrollEdgeEffectHidden(true, for: .all)
+                    // Hide the underlying native selector for compact
+                    // sheets too, so dismissing comments does not restore
+                    // a previously expanded tab picker over the video rail.
+                    .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))
+                    .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
+                                                 usesHorizontalStatus: horizontalCommentStatus))
             }
+            .tint(nil)
+            .tabItem { Label("首页", systemImage: "house") }
+            .tag(DYMainTab.home)
         }
         .environment(\.dyForwardOpenChat, { receipt in
             forwardedChat = receipt
@@ -4394,10 +4397,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                     insets = value
                     if !showComments { compactHeaderInsets = value }
                 }
-                .onGeometryChange(for: CGFloat.self) { proxy in
+                .ddOnGeometryChange(for: CGFloat.self) { proxy in
                     max(proxy.frame(in: .global).minY, proxy.safeAreaInsets.top)
                 } action: { contentTopInset = $0 }
-                .onGeometryChange(for: Bool.self) { proxy in
+                .ddOnGeometryChange(for: Bool.self) { proxy in
                     proxy.size.width >= DYDuoMetrics.legacyWideMin || (DYDuoMetrics.foldIsActive(proxy) && proxy.size.width > proxy.size.height)
                 } action: { measuredSidePanel = $0 }
                 // The author page owns the work's full-screen cover. Keep that
@@ -4409,7 +4412,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .onChange(of: authorWorkOpen) { _, open in
                     if !open { supportsSidePanel = measuredSidePanel }
                 }
-                .onGeometryChange(for: Bool.self) { proxy in
+                .ddOnGeometryChange(for: Bool.self) { proxy in
                     DYDuoMetrics.isDuoHardware && !DYDuoMetrics.foldIsActive(proxy) && proxy.size.width > proxy.size.height
                 } action: { duoLandscape = $0 }
                 .onChange(of: wide) { _, w in
@@ -4625,7 +4628,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .frame(width: width, height: geo.size.height, alignment: .topLeading)
                 .clipped()
             }
-            .onGeometryChange(for: CGFloat.self) { proxy in
+            .ddOnGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.width
             } action: { width in
                 if width > 1 { channelWidth = width }
@@ -4751,7 +4754,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             headerSearch.frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity)
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("douduo.feed")) } action: { topChrome = $0 }
+        .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .named("douduo.feed")) } action: { topChrome = $0 }
         .themeShadow(.mediaLabel)
     }
 
@@ -5363,7 +5366,7 @@ struct DYUpstreamVideoPage: View {
                 DYLiveModel.log("DDFORWARD share tap open=\(showForwardBubble) bar=bottom")
                 DYForwardBubblePresentation.set($showForwardBubble, !showForwardBubble)
             }
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
+            .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
         }
         .frame(maxWidth: .infinity)
         .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
@@ -5399,7 +5402,7 @@ struct DYUpstreamVideoPage: View {
                 DYLiveModel.log("DDFORWARD share tap open=\(showForwardBubble)")
                 DYForwardBubblePresentation.set($showForwardBubble, !showForwardBubble)
             }
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
+                .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
         }
         .padding(.vertical, DYConceptRailLayout.verticalPadding)
         .frame(width: DYConceptMetrics.width)
@@ -6393,7 +6396,7 @@ struct DYCommentPanel: View {
             .clipped()
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("douyin.comments.panel")
-            .onGeometryChange(for: CGFloat.self) { geo in
+            .ddOnGeometryChange(for: CGFloat.self) { geo in
                 DYDuoMetrics.bottomSafeAreaOverlap(in: geo)
             } action: { bottomSafeArea = $0 }
             .onDisappear { saveCommentPosition() }

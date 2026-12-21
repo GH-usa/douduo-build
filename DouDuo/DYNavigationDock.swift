@@ -371,7 +371,7 @@ struct DYNativeVideoActions: View {
             if verticalEdge == nil, let onBack {
                 standaloneControls(onBack)
                     .buttonStyle(.plain)
-                    .glassEffect(.regular, in: .capsule)
+                    .ddGlass(.regular, in: .capsule)
                     .padding(.leading, 8)
                     .padding(.top, 8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -412,7 +412,7 @@ struct DYNativeVideoActions: View {
                         actions.share
                     }
                     .padding(.vertical, 5)
-                    .glassEffect(.regular, in: .capsule)
+                    .ddGlass(.regular, in: .capsule)
                     .environment(\.colorScheme, .dark)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.video.actions")

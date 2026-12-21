@@ -129,7 +129,7 @@ struct DYMoreBubbleView: View {
         }
         .padding(14)
         .padding(.trailing, tail)
-        .glassEffect(.regular.tint(Color.black.opacity(0.6)),
+        .ddGlass(.regular.tint(Color.black.opacity(0.6)),
                      in: DYSpeechBubble(radius: 26, tail: tail, tailBottom: tailBottom))
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
@@ -176,7 +176,7 @@ struct DYMoreBubbleButton<Label: View>: View {
     var body: some View {
         Button { DYMoreBubble.toggle(anchor: frame, title: title, items: items) } label: { label() }
             .buttonStyle(.plain)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+            .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
             .accessibilityLabel("更多")
             .accessibilityIdentifier(id)
     }

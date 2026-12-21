@@ -123,7 +123,7 @@ struct DYClassicExpandableTitle: View {
             .lineLimit(expanded ? nil : 2)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .ddOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .accessibilityIdentifier("douyin.description")
             .environment(\.openURL, OpenURLAction { url in
                 if url == DYCaptionText.expandURL || url == DYCaptionText.actionURL {
@@ -330,14 +330,14 @@ struct DYExpandableTitle: View {
     private var inlineBody: some View {
         let measured = Text(caption)
             .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+            .ddOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
             .hidden().accessibilityHidden(true)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(caption)
                     .lineLimit(expanded ? nil : 1)
                     .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { visibleHeight = $0 }
+                    .ddOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { visibleHeight = $0 }
                     .background(alignment: .topLeading) { measured }
                     .accessibilityIdentifier("douyin.description")
                     .contentShape(Rectangle())
@@ -348,7 +348,7 @@ struct DYExpandableTitle: View {
         }
         .frame(maxWidth: Self.inlineMaxWidth(container: containerWidth), alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
+        .ddOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
     }
 
     /// 标题最宽多少：随所在那一栏的宽度自适应。手机竖屏整栏都给标题；
@@ -365,11 +365,11 @@ struct DYExpandableTitle: View {
                 .lineLimit(expanded ? nil : 1)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { visibleHeight = $0 }
+                .ddOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { visibleHeight = $0 }
                 .background(alignment: .topLeading) {
                     Text(caption)
                         .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+                        .ddOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
                         .hidden().accessibilityHidden(true)
                 }
                 .accessibilityIdentifier("douyin.description")

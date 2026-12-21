@@ -345,7 +345,7 @@ struct DYConceptNavCapsule: View {
         .padding(14)
         .padding(onLeft ? .leading : .trailing, DYConceptMetrics.bubbleTail)
         .frame(width: DYConceptMetrics.moreTile * 3 + 6 * 2 + 28 + DYConceptMetrics.bubbleTail)
-        .glassEffect(.regular.tint(Color.black.opacity(0.6)),
+        .ddGlass(.regular.tint(Color.black.opacity(0.6)),
                      in: DYSpeechBubble(radius: 26, tail: DYConceptMetrics.bubbleTail,
                                         tailBottom: DYConceptMetrics.bubbleTailBottom, tailOnLeading: onLeft))
         .environment(\.colorScheme, .dark)
@@ -481,7 +481,7 @@ struct DYConceptNavCapsule: View {
             .foregroundStyle(.white)
             .fixedSize()
             .padding(.horizontal, 12).frame(height: 32)
-            .glassEffect(.regular.tint(Color.black.opacity(0.6)), in: .capsule)
+            .ddGlass(.regular.tint(Color.black.opacity(0.6)), in: .capsule)
     }
 
     /// 放大镜里的大图标
@@ -490,7 +490,7 @@ struct DYConceptNavCapsule: View {
             .font(.system(size: 30, weight: .semibold, design: .rounded))
             .foregroundStyle(.white)
             .frame(width: d, height: d)
-            .glassEffect(.clear, in: .circle)
+            .ddGlass(.clear, in: .circle)
             .overlay(Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 1))
     }
 }
@@ -836,7 +836,7 @@ struct DYConceptShareBubble: View {
                     .accessibilityHidden(true)
                 panel
                     .padding(.trailing, tail)
-                    .glassEffect(.regular.tint(Color.black.opacity(0.6)),
+                    .ddGlass(.regular.tint(Color.black.opacity(0.6)),
                                  in: DYSpeechBubble(radius: 26, tail: tail, tailBottom: tailBottom))
                     .environment(\.colorScheme, .dark)
                     .scaleEffect(DYConceptMetrics.forwardBubbleScale, anchor: UnitPoint(x: 1, y: 1))
@@ -873,7 +873,7 @@ struct DYConceptShareBubble: View {
     private func tile(_ icon: String, _ label: String, _ fg: Color) -> some View {
         VStack(spacing: 8) {
             Image(systemName: icon).font(.system(size: 20, weight: .semibold)).foregroundStyle(fg)
-                .frame(width: 52, height: 52).glassEffect(.clear, in: .circle)
+                .frame(width: 52, height: 52).ddGlass(.clear, in: .circle)
             Text(label).font(.caption).foregroundStyle(fg.opacity(0.9))
         }
     }

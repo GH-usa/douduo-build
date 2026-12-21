@@ -871,8 +871,8 @@ struct DYMessagesScreen: View {
                             }
                         }
                     }
-                    .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-                    .scrollEdgeEffectHidden(true, for: .all)
+                    .toolbarBackground(.hidden, for: .navigationBar)
+                    .ddScrollEdgeEffectHidden(true, for: .all)
                     .toolbar {
                         // iOS 27.1+ 简洁/极简：返回 / 分类 / 更多 / 我的 全在自绘右侧栏（messageRail），样式和位置跟视频页右侧栏一致。
                         // 经典模式：系统竖栏本身有 我的/消息/首页 Tab，再画一根栏会叠在同一列 →
@@ -912,7 +912,7 @@ struct DYMessagesScreen: View {
                     ProgressView()
                     Text("正在打开“\(forwardedShare.contact.name)”")
                 }
-                .padding(24).glassEffect(.regular, in: .rect(cornerRadius: 20))
+                .padding(24).ddGlass(.regular, in: .rect(cornerRadius: 20))
             }
         }
         .alert("暂未打开会话", isPresented: $shareOpenFailed) {
@@ -1359,7 +1359,7 @@ struct DYMessagesScreen: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: .circle)
+                        .ddGlass(.regular.interactive(), in: .circle)
                         .disabled(openingChat != nil)
                         .accessibilityLabel("返回")
                         .accessibilityIdentifier("douyin.messages.back")
@@ -1454,7 +1454,7 @@ struct DYMessagesScreen: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
+                .ddGlass(.regular.interactive(), in: .circle)
                 .disabled(openingChat != nil)
                 .accessibilityLabel("返回")
                 .accessibilityIdentifier(!showingMine && navigation.hasDetail ? "douyin.messages.back" : "douyin.messages.close")
@@ -1472,14 +1472,14 @@ struct DYMessagesScreen: View {
                 }
                 .padding(.vertical, 8)
                 .frame(width: Self.railWidth)
-                .glassEffect(.regular, in: .capsule)
+                .ddGlass(.regular, in: .capsule)
             } else {
                 // 「我的」页：「账号」放在分类组的位置，整组高度跟信息页四个分类一样（空着占位），
                 // 两页栏高一致，返回键不上下跳
                 VStack(spacing: theme.media.actionItemSpacing) {
                     railButton(icon: "person.2.circle", title: "账号", selected: false, badge: 0,
                                id: "douyin.mine.accounts.rail") { NotificationCenter.default.post(name: .dyOpenAccounts, object: nil) }
-                    .glassEffect(.regular, in: .capsule)
+                    .ddGlass(.regular, in: .capsule)
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 8)
@@ -1502,7 +1502,7 @@ struct DYMessagesScreen: View {
                 }
                     .padding(.vertical, 6)
                     .frame(width: Self.railWidth)
-                    .glassEffect(.regular, in: .capsule)
+                    .ddGlass(.regular, in: .capsule)
             }
         }
         // 跟视频页右侧栏同一套避让：状态栏（时间/信号环）显示时是系统遮挡区，
@@ -2266,13 +2266,13 @@ struct DYMessagesScreen: View {
                     }
                 }
                     .padding(.horizontal, 16).padding(.vertical, 12)
-                    .glassEffect(.regular, in: .capsule)
+                    .ddGlass(.regular, in: .capsule)
                     .padding(.bottom, composer.bottomInset + chatKeyboardOverlap)
                     .accessibilityIdentifier("douyin.messages.composer.connecting")
             }
             if composer.isConnected(to: navigation.chatID) {
                 DYChatComposer(model: composer, active: navigation.isChat && openingChat == nil, bridge: bridge)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerBarHeight = $0 }
+                    .ddOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerBarHeight = $0 }
                     .padding(.horizontal, 16).padding(.bottom, composer.bottomInset + chatKeyboardOverlap)
             }
         }
@@ -2284,7 +2284,7 @@ struct DYMessagesScreen: View {
                     .allowsHitTesting(false)
             }
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chatPaneFrame = $0 }
+        .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chatPaneFrame = $0 }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { noteKeyboard($0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { noteKeyboard($0, hidden: true) }
         .accessibilityElement(children: .contain)
@@ -2412,7 +2412,7 @@ struct DYMessagesScreen: View {
                 .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
-            .scrollEdgeEffectHidden(true, for: .all)
+            .ddScrollEdgeEffectHidden(true, for: .all)
             .scrollContentBackground(.hidden)
             .scrollIndicators(.hidden)
             .accessibilityIdentifier("douyin.messages.list")
@@ -2504,7 +2504,7 @@ struct DYMessagesScreen: View {
         }
         .padding(.vertical, 8)
         .frame(width: Self.railWidth)
-        .glassEffect(.regular, in: .capsule)
+        .ddGlass(.regular, in: .capsule)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("douyin.messages.rail")
     }
@@ -4091,7 +4091,7 @@ struct DYForwardScreen: View {
                     .background {
                         GeometryReader { p in Color.clear.preference(key: DYForwardBubbleHeightKey.self, value: p.size.height) }
                     }
-                    .glassEffect(.regular.tint(Color.black.opacity(0.6)),
+                    .ddGlass(.regular.tint(Color.black.opacity(0.6)),
                                  in: DYSpeechBubble(radius: 26, tail: tail, tailBottom: tailBottom))
                     // 弹出：从分享键那里过冲回弹；收回：快速缩回分享键
                     .scaleEffect((bubbleShown ? 1 : 0.1) * k, anchor: UnitPoint(x: 1, y: h > 0 ? min(1, max(0, 1 - tailBottom / h)) : 1))

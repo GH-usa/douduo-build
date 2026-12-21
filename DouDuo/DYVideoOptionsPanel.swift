@@ -31,7 +31,7 @@ struct DYVideoOptionsPanel: View {
                 }
             }
             .padding(.horizontal, 12)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+            .ddOnGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
             .contentShape(Rectangle())
             .modifier(DYPanelDismissGesture(onClose: { dismiss() }))
             ScrollView {
@@ -123,7 +123,7 @@ struct DYVideoOptionsPanel: View {
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
-            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top <= 1 } action: { _, atTop in listAtTop = atTop }
+            .modifier(DYScrollTopObserver(atTop: $listAtTop))
             .modifier(DYPanelDismissGesture(isAtTop: listAtTop, onClose: { dismiss() }))
             .accessibilityIdentifier("douyin.options.list")
         }

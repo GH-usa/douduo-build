@@ -258,7 +258,7 @@ struct DYFeedLivePage: View {
                 DYLiveModel.log("DDFORWARD live share tap open=\(shareOpen) bar=bottom")
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { shareOpen.toggle() }
             }
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
+            .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .contain)
@@ -616,7 +616,7 @@ struct DYConceptLiveColumn: View {
                                 scale: l.glyph, number: l.number, iconScale: 122.0 / 153.0, action: enter)
             DYConceptRailButton(icon: "arrowshape.turn.up.right.fill", text: "转发", tint: tint, id: "douyin.feed.live.share",
                                 name: "转发直播间", scale: l.glyph, number: l.number, action: share)
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { anchor($0) }
+                .ddOnGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { anchor($0) }
         }
         .padding(.vertical, DYConceptRailLayout.verticalPadding)
         .frame(width: DYConceptMetrics.width)
