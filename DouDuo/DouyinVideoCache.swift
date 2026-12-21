@@ -110,7 +110,7 @@ actor DYVideoCache {
     }
 
     /// 调试日志用（不要求精确）
-    private static let downloadCount = Mutex(0)
+    private static let downloadCount = DDMutex(0)
     nonisolated static var activeDownloads: Int { downloadCount.withLock { $0 } }
 
     private var entries: [Entry]

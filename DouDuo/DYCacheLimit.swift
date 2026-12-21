@@ -40,7 +40,7 @@ enum DYCacheLimit {
         return max(0, used - limit)
     }
 
-    private static let running = Mutex(false)
+    private static let running = DDMutex(false)
 
     /// 超限就回收到上限以内。重复调用安全：同一时间只跑一个。
     @MainActor

@@ -250,8 +250,8 @@ struct DYNativeChatView: View {
             .contentMargins(.bottom, bottomInset, for: .scrollIndicators)
             // 首次铺内容、往后补消息、输入框长高：都贴底（往上翻页时 .sizeChanges 不跳，保持当前位置由 loadOlder 前后锚点处理）
             .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .ddDefaultScrollAnchor(.bottom, for: .initialOffset)
+            .ddDefaultScrollAnchor(.bottom, for: .sizeChanges)
             .scrollDismissesKeyboard(.interactively)
             .overlay {
                 if model.loading && model.messages.isEmpty {

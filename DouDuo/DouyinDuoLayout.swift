@@ -996,7 +996,7 @@ extension View {
         else { self }
     }
     @ViewBuilder func dyPanelGlass<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) { self.ddGlass(.regular, in: shape) }
+        if #available(iOS 26.0, *) { self.glassEffect(.regular, in: shape) }
         else { self.background(.ultraThinMaterial, in: shape) }
     }
 }
