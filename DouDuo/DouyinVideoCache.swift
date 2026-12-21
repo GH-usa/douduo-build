@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import Synchronization
 
 /// 浏览会话保存在 Application Support，不随视频缓存清理或系统回收而丢失。
 struct DYFeedSession: Codable {

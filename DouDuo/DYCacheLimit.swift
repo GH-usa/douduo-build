@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 import WebKit
 
 /// 缓存上限：视频缓存 + 图片 / 消息预览 + 网页数据（即「清理缓存」会清掉的那部分）合计不超过设定值。
